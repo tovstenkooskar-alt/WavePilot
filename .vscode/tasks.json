@@ -1,0 +1,52 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "WavePilot — запустить",
+      "type": "process",
+      "command": "${env:LOCALAPPDATA}\\Python\\pythoncore-3.15-64\\python.exe",
+      "args": [
+        "-B",
+        "WavePilot.pyw"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "WavePilot — тесты без управления мышью",
+      "type": "process",
+      "command": "${env:LOCALAPPDATA}\\Python\\pythoncore-3.15-64\\python.exe",
+      "args": [
+        "-B",
+        "check.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "WavePilot — собрать установщик",
+      "type": "process",
+      "command": "${env:LOCALAPPDATA}\\Python\\pythoncore-3.15-64\\python.exe",
+      "args": [
+        "-B",
+        "build.py"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    }
+  ]
+}
