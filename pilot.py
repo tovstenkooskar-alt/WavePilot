@@ -83,6 +83,81 @@ def point(pos, size):
     return (pos[0] * W // size[0], pos[1] * H // size[1])
 
 
+def detail(frame, key):
+    return grid(frame, *key, 16, 10, 28, 16)
+
+
+def changed_pixels(before, after):
+    return tuple(i for i in range(0,len(before),3)
+                 if sum((before[i+j]-after[i+j])**2 for j in range(3)) >= 3*28**2)
+
+
+def learn_effect(step, size, before, released, frames):
+    """Keep the repeatable part of a change, ignoring hover, button-down and brief flashes."""
+    step['hold']=round(min(.18,max(.065,released-step['t'])),4)
+    sample=[(t,f) for t,f in frames if .08<=t-released<=1.05]
+    if len(sample)<2:
+        return
+    fields=['pos']
+    if step['watch']!=step['pos']:
+        fields.append('watch')
+    for zone in fields:
+        key=point(step[zone],size)
+        original=detail(before,key)
+        for n,(t,frame) in enumerate(sample):
+            if t-released<.16:
+                continue
+            previous=next((f for ts,f in reversed(sample[:n]) if t-ts>=.06),None)
+            if previous is None:
+                continue
+            now=detail(frame,key)
+            earlier=detail(previous,key)
+            pixels=changed_pixels(original,now)
+            if len(pixels)<10:
+                continue
+            stable=[i for i in pixels if sum((now[i+k]-earlier[i+k])**2 for k in range(3))<=3*15**2]
+            if len(stable)<10 or len(stable)<.70*len(pixels):
+                continue
+            reference=bytearray(original)
+            for i in stable:
+                reference[i:i+3]=now[i:i+3]
+            step['effect']=dict(zone=zone,before=pack(original),after=pack(reference),
+                                delay=round(t-released,4))
+            return
+
+
+class Effect:
+    """Classify a demonstrated visual transition using only its changed pixels."""
+    def __init__(self,data,step,size):
+        zone=data['zone']
+        if zone not in ('watch','pos') or not .07<=data['delay']<=1.1:
+            raise ValueError('Неверная область проверки результата.')
+        self.zone=zone
+        self.key=point(step[zone],size)
+        self.delay=data['delay']
+        self.before=unpack(data['before'],PATCH_SIZE)
+        self.after=unpack(data['after'],PATCH_SIZE)
+        self.pixels=changed_pixels(self.before,self.after)
+        if len(self.pixels)<10:
+            raise ValueError('Нет устойчивого образца результата.')
+
+    def state(self,frame):
+        img=detail(frame,self.key)
+        votes=[0,0]
+        for i in self.pixels:
+            old=sum((img[i+k]-self.before[i+k])**2 for k in range(3))
+            new=sum((img[i+k]-self.after[i+k])**2 for k in range(3))
+            if old<.55*new and old<=3*32**2:
+                votes[0]+=1
+            elif new<.55*old and new<=3*32**2:
+                votes[1]+=1
+        if votes[1]>=.74*len(self.pixels):
+            return 'after'
+        if votes[0]>=.88*len(self.pixels):
+            return 'before'
+        return 'unknown'
+
+
 def teach(t, button, pos, size, frames, watch=None):
     """frames is a deque of (timestamp, pre-click frame). Save only small feature grids."""
     if not frames or t - frames[-1][0] > .25:
@@ -123,6 +198,24 @@ class Step:
         self.key = point(self.watch, size)
         self.bg = unpack(d['bg'], SCENE_SIZE)
         self.net = RBF([unpack(s, PATCH_SIZE) for s in d['samples']])
+        self.hold=float(d.get('hold',.075))
+        if not .05<=self.hold<=.20:
+            raise ValueError('Неверная длительность нажатия.')
+        self.effect=Effect(d['effect'],d,size) if d.get('effect') else None
+        self.anchor=point(self.pos,size)
+        self.button_view=unpack(d['target_view'],PATCH_SIZE) if d.get('target_view') else None
+
+    def eligible(self,frame,threshold):
+        local,context=self.compare(frame)
+        if local<threshold or context<.53:
+            return False
+        if self.button_view and dist2(detail(frame,self.anchor),self.button_view)>27**2:
+            return False
+        return not self.effect or self.effect.state(frame)=='before'
+
+    @property
+    def conditional(self):
+        return self.effect is not None and len(self.net.centers)>1
 
     def compare(self, frame):
         local = self.net.score(patch(frame, self.key))
@@ -132,7 +225,8 @@ class Step:
 
 class Profile:
     def __init__(self, doc):
-        if doc['version'] != 1 or doc['target'] not in ('practice','roblox'):
+        self.version=doc['version']
+        if self.version not in (1,2) or doc['target'] not in ('practice','roblox'):
             raise ValueError('Неизвестный формат записи.')
         self.size = tuple(doc['size'])
         if len(self.size)!=2 or not all(type(v) is int and 100 <= v <= 16384 for v in self.size):
@@ -141,6 +235,7 @@ class Profile:
             raise ValueError('Неверная длина записи.')
         self.target = doc['target']
         self.steps = [Step(s,self.size) for s in doc['steps']]
+        self.verified=sum(s.effect is not None for s in self.steps)
         if any(b.t < a.t for a,b in zip(self.steps,self.steps[1:])):
             raise ValueError('Неверная последовательность времени.')
         self.name = str(doc['name'])[:64]
@@ -153,6 +248,37 @@ class Profile:
 
     def matches_end(self, frame):
         return self.victory is not None and dist2(self.victory,scene(frame)) < 30**2
+
+
+class Policy:
+    """Bounded choice among independent, visibly enabled actions. Never invent coordinates."""
+    def __init__(self, profile,threshold):
+        self.p=profile
+        self.threshold=threshold
+        self.pending=list(range(len(profile.steps)))
+
+    def choices(self):
+        seen=[]
+        for index in self.pending[:4]:
+            step=self.p.steps[index]
+            if seen and not step.conditional:
+                break
+            if any(abs(x-step.anchor[0])<27 and abs(y-step.anchor[1])<17 for x,y in seen):
+                break
+            yield index
+            if not step.conditional:
+                break
+            seen.append(step.anchor)
+
+    def choose(self,frame):
+        available=[]
+        for i in self.choices():
+            action=self.p.steps[i]
+            if action.eligible(frame,self.threshold):
+                available.append(i)
+        if len(available)==1:
+            return available[0]
+        return None
 
 
 class Gate:
@@ -204,7 +330,7 @@ class Gate:
 
 
 def read(path):
-    if path.stat().st_size > 6000000:
+    if path.stat().st_size > 12000000:
         raise ValueError('Слишком большой файл записи.')
     return Profile(json.loads(path.read_text(encoding='utf-8')))
 

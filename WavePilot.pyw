@@ -16,6 +16,7 @@ from tkinter import ttk, messagebox
 import winpilot as w
 import pilot as p
 import practice as demo
+import night
 
 DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'WavePilot' / 'Runs'
 BG='#eff3f8'
@@ -78,6 +79,15 @@ class Exercise:
         if self.job:
             self.win.after_cancel(self.job)
         self.i=0
+        self.order=list(demo.ORDER)
+        if self.app.smart.get() and not self.app.profile:
+            random.shuffle(self.order)
+        elif self.app.profile and self.app.profile.target=='practice':
+            prof=self.app.profile
+            xs=[round(s.pos[0]*320/prof.size[0]) for s in prof.steps]
+            order=[min(range(4),key=lambda j:abs(x-demo.CENTERS[j][0])) for x in xs]
+            if sorted(order)==[0,1,2,3]:
+                self.order=order
         self.ready=False
         self.draw()
         self.job=self.win.after(1200,self.light)
@@ -101,24 +111,24 @@ class Exercise:
     def draw(self):
         c=self.c
         c.delete('all')
-        for x,y,a,b,color in demo.boxes(self.i,self.ready):
+        for x,y,a,b,color in demo.boxes(self.i,self.ready,self.order):
             c.create_rectangle(x*self.w/320,y*self.h/180,a*self.w/320,b*self.h/180,
                                outline='',fill=color)
         if self.i==4:
-            self.txt(79,'4 из 4  ·  Готово',33,INK)
-            self.txt(102,'F9 — закончить запись     /     R — сначала',15,INK)
+            self.txt(32,'4 из 4  ·  Готово',30,INK)
+            self.txt(154,'F9 — закончить запись     /     R — сначала',15,INK)
             return
         self.txt(25,'Учебный проход    /    %d из 4' % self.i,23)
         self.txt(44,'Нажми F7 для автопрохода или F6 для записи своих кликов',15,'#afc4e3')
         for i,(x,y) in enumerate(demo.CENTERS):
             c.create_text(x*self.w/320,136*self.h/180,text=str(i+1),
-                          fill=MINT if self.ready and i==demo.ORDER[self.i] else WHITE,font=font(15,True))
+                          fill=MINT if self.ready and i==self.order[self.i] else WHITE,font=font(15,True))
         self.txt(154,'Следующая цель выделена зелёным' if self.ready else 'Ждём сигнал…',16,MINT)
 
     def hit(self,e):
         if not self.ready or self.i==4:
             return
-        x,y=demo.CENTERS[demo.ORDER[self.i]]
+        x,y=demo.CENTERS[self.order[self.i]]
         if abs(e.x*320/self.w-x)>31 or abs(e.y*180/self.h-y)>27:
             return
         self.i+=1
@@ -131,12 +141,12 @@ class Exercise:
 class App:
     def __init__(self,root):
         self.root=root
-        root.title('WavePilot   /   Визуальный автопроход')
+        root.title('WavePilot 1.1   /   Визуальный автопроход')
         root.configure(bg=BG)
         if (BASE/'wave.ico').exists():
             root.iconbitmap(str(BASE/'wave.ico'))
-        root.minsize(816,565)
-        root.geometry('880x628')
+        root.minsize(852,648)
+        root.geometry('912x668')
         self.exercise=None
         self.events=queue.Queue()
         self.halt=threading.Event()
@@ -147,6 +157,10 @@ class App:
         self.last={k:w.down(k) for k in (w.F6,w.F7,w.F9)}
         self.paths=[]
         self.profile=None
+        self.night=False
+        self.smart=tk.BooleanVar(value=True)
+        self.retry=tk.BooleanVar(value=False)
+        self.delay=tk.StringVar(value='120')
         self.worker=None
         head=panel(root,INK,padx=24,pady=16)
         head.pack(fill='x')
@@ -154,7 +168,7 @@ class App:
         logo.pack(side='left',padx=(0,8))
         logo.create_line(3,19,10,19,16,6,23,29,30,14,38,14,fill=MINT,width=4,
                          capstyle='round',joinstyle='round')
-        label(head,'WavePilot',23,WHITE,True).pack(side='left')
+        label(head,'WavePilot 1.1',23,WHITE,True).pack(side='left')
         label(head,'   /   Визуальный автопроход',14,'#b5c5de').pack(side='left')
         self.flag=label(head,'●   ГОТОВ',12,MINT,True)
         self.flag.pack(side='right')
@@ -169,8 +183,8 @@ class App:
         bar=panel(body,WHITE,padx=20,pady=14)
         bar.pack(fill='x',pady=(0,14))
         button(bar,'Учебное поле   →',self.practice,SOFT,BLUE).pack(side='right')
-        label(bar,'1   Запиши прохождение      2   Вернись на старт      3   Запусти',15,INK,True).pack(anchor='w')
-        label(bar,'Горячие клавиши работают, пока открыта программа и активно окно игры.',13,MUTED).pack(anchor='w',pady=(4,0))
+        label(bar,'Выбери профиль или запиши свой пример',16,INK,True).pack(anchor='w')
+        label(bar,'В окне игры нажми F7 для запуска. F9 останавливает выполнение.',13,MUTED).pack(anchor='w',pady=(4,0))
         area=panel(body,BG)
         area.pack(fill='both',expand=True)
         area.columnconfigure(0,weight=4,uniform='wide')
@@ -191,8 +205,12 @@ class App:
               14,INK,wraplength=275).pack(anchor='w',pady=(12,6))
         label(left,'F8 запоминает область под курсором как условие следующего клика.',13,MUTED,
               wraplength=275).pack(anchor='w')
+        label(left,'Пауза после наведения, мс',14,INK,True).pack(anchor='w',pady=(15,5))
+        ttk.Combobox(left,state='readonly',values=('60','90','120','160','200','250','350','500'),
+                     textvariable=self.delay,font=font(15),width=10).pack(fill='x',ipady=3)
+        label(left,'Если клик опережает игру, выбери 160 или 200.',12,MUTED,wraplength=302).pack(anchor='w',pady=(5,0))
         button(left,'F6    Записать',lambda:self.countdown('rec'),INK).pack(side='bottom',fill='x',pady=(10,0))
-        label(right,'Мои прохождения',19,INK,True).pack(anchor='w')
+        label(right,'Профиль прохождения',19,INK,True).pack(anchor='w')
         self.chooser=ttk.Combobox(right,state='readonly',font=font(14),width=24)
         self.chooser.pack(fill='x',ipady=4,pady=(10,7))
         self.chooser.bind('<<ComboboxSelected>>',lambda e:self.choose())
@@ -202,11 +220,17 @@ class App:
         foot=panel(right,WHITE)
         foot.pack(side='bottom',fill='x',pady=(6,0))
         self.strict=tk.BooleanVar(value=False)
-        tk.Checkbutton(foot,text='Строгая проверка',variable=self.strict,font=font(13),fg=INK,
-                       selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0).pack(side='left')
+        self.smart_box=tk.Checkbutton(foot,text='По экрану',variable=self.smart,font=font(13),fg=INK,
+                       selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0,command=self.redraw)
+        self.smart_box.pack(side='left')
+        self.strict_box=tk.Checkbutton(foot,text='Строго',variable=self.strict,font=font(13),fg=INK,
+                       selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0)
+        self.strict_box.pack(side='left')
         self.link=label(foot,'Папка записей ↗',13,BLUE,True,cursor='hand2')
         self.link.pack(side='right')
         self.link.bind('<Button-1>',lambda e:self.folder())
+        tk.Checkbutton(right,text='Разрешить один повтор без реакции',variable=self.retry,
+                       font=font(13),fg=INK,activebackground=WHITE,bg=WHITE,bd=0).pack(side='bottom',anchor='w')
         self.map=tk.Canvas(right,bg='#f3f6fc',bd=0,highlightthickness=0,height=80)
         self.map.pack(fill='both',expand=True,pady=(8,0))
         self.map.bind('<Configure>',lambda e:self.redraw())
@@ -221,18 +245,19 @@ class App:
     def practice(self):
         if self.busy:
             return
+        if not self.profile or self.profile.target!='practice':
+            self.chooser.current(0)
+            self.choose()
         if self.exercise:
+            self.exercise.reset()
             self.exercise.win.lift()
             self.exercise.win.focus_set()
         else:
             self.exercise=Exercise(self)
-        if not self.profile or self.profile.target!='practice':
-            self.chooser.current(0)
-            self.choose()
 
     def refresh(self,saved=None):
-        self.paths=[None]
-        labels=['Учебный проход   ·   встроенный']
+        self.paths=[None,None]
+        labels=['Учебный проход   ·   встроенный','FNAF TD   ·   Ночь 1   ·   Легко   ·   1920 × 1080']
         for path in sorted(DATA.glob('run-*.json'),reverse=True):
             try:
                 obj=p.read(path)
@@ -246,12 +271,25 @@ class App:
 
     def choose(self):
         idx=self.chooser.current()
+        self.night=idx==1
         try:
-            self.profile=p.read(self.paths[idx]) if idx>0 else None
+            self.profile=p.read(self.paths[idx]) if idx>1 else None
         except Exception as err:
             self.status(str(err),True)
             self.chooser.current(0)
             self.profile=None
+        legacy=self.profile and self.profile.version==1
+        self.smart.set(not legacy)
+        self.smart_box.config(state='disabled' if self.night or legacy else 'normal')
+        self.strict_box.config(state='disabled' if self.night else 'normal')
+        if self.night:
+            self.status('После загрузки карты выставь тот же ракурс. При 600 на балансе нажми F7 в игре.')
+        elif legacy:
+            self.status('Старая запись. Для проверки результата каждого клика запиши новый пример.')
+        elif self.profile:
+            self.status('Образцы результата есть для %d из %d действий.' % (self.profile.verified,len(self.profile.steps)))
+        else:
+            self.status('Открой учебное поле и нажми F7.')
         self.redraw()
 
     def redraw(self):
@@ -259,6 +297,11 @@ class App:
         c.delete('all')
         profile=self.profile
         steps=profile.steps if profile else None
+        if self.night:
+            self.info.config(text='4 размещения   ·   9 улучшений   ·   15 волн')
+            c.create_text(15,12,anchor='nw',width=max(265,c.winfo_width()-26),
+                          font=font(14,True),fill=INK,text='Старт с 600 на балансе. Карточки 5 и 4.\n\nПроверяю цену и уровень после покупки.\nКамера и раскладка как в примере.')
+            return
         if steps:
             width,height=profile.size
             n=len(steps)
@@ -266,11 +309,11 @@ class App:
             text='%d действий   ·   %d:%02d   ·   %d × %d' % (n,profile.end_time//60,profile.end_time%60,width,height)
         else:
             pts=[(demo.CENTERS[i][0]/320,.55) for i in demo.ORDER]
-            text='4 действия   ·   кнопки с меняющейся задержкой'
+            text='4 действия   ·   '+('случайный порядок кнопок' if self.smart.get() else 'порядок из записи')
         self.info.config(text=text)
         width,height=max(20,c.winfo_width()-36),max(20,c.winfo_height()-35)
         coords=[(18+x*width,17+y*height) for x,y in pts]
-        if len(coords)>1:
+        if len(coords)>1 and not (self.smart.get() and not profile):
             c.create_line(*[v for pt in coords for v in pt],fill='#b4c6f4',width=2,dash=(4,3))
         for i,(x,y) in enumerate(coords):
             marker=len(coords)<=12 or i in (0,len(coords)-1)
@@ -292,7 +335,7 @@ class App:
     def countdown(self,action):
         if self.busy:
             return
-        if action=='run' and not self.profile:
+        if action=='run' and not self.profile and not self.night:
             self.practice()
             return
         self.busy=True
@@ -318,6 +361,8 @@ class App:
         try:
             target=w.Target(exercise.hwnd if exercise else None)
             profile=self.profile
+            if action=='run' and self.night:
+                action='night'
             if action=='run' and not profile:
                 if target.kind!='practice':
                     raise ValueError('Выбери запись Roblox в списке. Учебный пример работает только на учебном поле.')
@@ -331,14 +376,15 @@ class App:
             self.flag.config(text='●   ЗАПИСЬ' if action=='rec' else '●   АВТОПРОХОД')
             self.status('Запуск…   F9 — остановить.')
             name=self.name.get().strip()[:52] or time.strftime('Уровень %d.%m %H.%M')
-            args=(action,target,name,profile,.84 if self.strict.get() else .72)
+            args=(action,target,name,profile,.84 if self.strict.get() else .72,
+                  self.smart.get(),self.retry.get(),int(self.delay.get()))
             self.worker=threading.Thread(target=self.process,args=args,daemon=False)
             self.worker.start()
         except Exception as err:
             self.busy=False
             self.status(str(err),True)
 
-    def process(self,action,target,name,profile,threshold):
+    def process(self,action,target,name,profile,threshold,smart,retry,delay_ms):
         def send(key,value):
             self.events.put((key,value))
         cap=None
@@ -348,8 +394,10 @@ class App:
                 doc=w.record(target,cap.grab,self.halt,send,name,self.finish)
                 path=p.save(DATA,doc)
                 send('saved',path)
+            elif action=='night':
+                send('result',night.run(target,cap,self.halt,send,delay_ms,retry))
             else:
-                send('result',w.play(target,cap.grab,self.halt,send,profile,threshold))
+                send('result',w.play(target,cap.grab,self.halt,send,profile,threshold,smart,retry,delay_ms))
         except w.Stopped:
             send('result','Остановлено пользователем.')
         except Exception as err:
@@ -368,7 +416,8 @@ class App:
                 self.flag.config(text='●   ГОТОВ')
             elif event=='saved':
                 self.refresh(value)
-                self.status('Готово. Вернись в начало того же уровня и нажми F7 в окне игры.')
+                self.status('Сохранено. Образцы результата есть для %d из %d действий. F7 — старт.' %
+                            (self.profile.verified,len(self.profile.steps)))
             else:
                 self.status(value,event=='error')
         if self.closing and not self.busy:

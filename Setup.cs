@@ -5,7 +5,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Forms;
 [assembly: AssemblyTitle("WavePilot Setup")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 class Setup {
     static void Unpack(string folder, bool dry) {
         string root=Path.GetFullPath(folder)+Path.DirectorySeparatorChar;
@@ -29,18 +29,18 @@ class Setup {
     [STAThread] static int Main(string[] args) {
         bool dry=args.Length==1 && args[0]=="--verify";
         string parent=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs");
-        string dir=Path.Combine(parent,"WavePilot");
+        string dir=Path.Combine(parent,"WavePilot 1.1");
         try {
             if(dry) { Unpack(dir,true); return 0; }
             if(Directory.Exists(dir)) {
                 if(!File.Exists(Path.Combine(dir,"WavePilot.exe")))
                     throw new IOException("Папка уже существует. Проверьте её содержимое перед установкой.\n"+dir);
-                if(MessageBox.Show("WavePilot уже установлен. Открыть его?","WavePilot",MessageBoxButtons.YesNo)==DialogResult.Yes)
+                if(MessageBox.Show("WavePilot 1.1 уже установлен. Открыть его?","WavePilot",MessageBoxButtons.YesNo)==DialogResult.Yes)
                     Process.Start(Path.Combine(dir,"WavePilot.exe"));
                 return 0;
             }
-            if(MessageBox.Show("Установить WavePilot для текущего пользователя?\n\n"+dir+
-               "\n\nВ меню «Пуск» появится ярлык. Python входит в комплект. Игра и автопроход не запустятся автоматически.",
+            if(MessageBox.Show("Установить WavePilot 1.1 для текущего пользователя?\n\n"+dir+
+               "\n\nЗакройте предыдущую версию перед запуском. Старые записи сохранятся. В меню «Пуск» появится ярлык WavePilot 1.1.",
                "WavePilot   /   Установка",MessageBoxButtons.OKCancel,MessageBoxIcon.Question)!=DialogResult.OK) return 0;
             Directory.CreateDirectory(parent);
             string tmp=Path.Combine(parent,"WavePilot-"+Guid.NewGuid().ToString("N"));
@@ -50,10 +50,10 @@ class Setup {
             try {
                 dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
                 string menu=Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-                dynamic link=shell.CreateShortcut(Path.Combine(menu,"WavePilot.lnk"));
+                dynamic link=shell.CreateShortcut(Path.Combine(menu,"WavePilot 1.1.lnk"));
                 link.TargetPath=exe;
                 link.WorkingDirectory=dir;
-                link.Description="WavePilot";
+                link.Description="WavePilot 1.1";
                 link.Save();
             } catch {
                 MessageBox.Show("Не удалось создать ярлык. Приложение установлено в папку\n"+dir,"WavePilot");

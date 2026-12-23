@@ -156,9 +156,11 @@ class Target:
         self.check()
         if halt.is_set() or down(F9):
             raise Stopped()
+        if self.local()!=step.pos:
+            raise RuntimeError('Курсор ушёл с цели перед нажатием. Клик отменён.')
         emit(a)
         try:
-            halt.wait(.035)
+            halt.wait(step.hold)
         finally:
             emit(b)
 
@@ -187,6 +189,18 @@ class Capture:
             raise RuntimeError('Получен чёрный кадр. Попробуй оконный режим.')
         return data
 
+    def region(self,x,y,width,height):
+        self.target.check()
+        if not (0<width<=p.W and 0<height<=p.H and x>=0 and y>=0 and
+                x+width<=self.target.size[0] and y+height<=self.target.size[1]):
+            raise ValueError('Участок интерфейса выходит за границы окна.')
+        if not stretch(self.dc,0,0,width,height,self.src,self.target.x+x,self.target.y+y,
+                       width,height,0x00CC0020):
+            raise RuntimeError('Не удалось прочитать панель игры.')
+        flush()
+        return b''.join(C.string_at(self.bits.value+row*4*p.W,width*4)
+                        for row in range(height))
+
     def close(self):
         if self.old:
             select(self.dc,self.old)
@@ -206,6 +220,11 @@ def record(target, grab, halt, report, name,finish=None):
     watch = None
     states = {k:down(k) for k in (1,2,F8)}
     pressed_at = {}
+    prior=None
+    released=None
+    def finish_step():
+        if prior is not None and released is not None:
+            p.learn_effect(steps[-1],target.size,prior,released,frames)
     report('status','Запись началась. F8 — индикатор, F9 — сохранить.')
     while True:
         t = clock()-start
@@ -215,8 +234,9 @@ def record(target, grab, halt, report, name,finish=None):
         if down(F9) or (finish is not None and finish.is_set()):
             if not steps:
                 raise RuntimeError('Нет действий для сохранения.')
+            finish_step()
             end = p.pack(p.scene(grab()))
-            return dict(version=1,name=name,target=target.kind,size=list(target.size),
+            return dict(version=2,name=name,target=target.kind,size=list(target.size),
                         end_time=round(t,4),end=end,steps=steps)
         if t>=p.MAX_TIME:
             raise RuntimeError('Достигнут предел записи. Запиши уровень по частям.')
@@ -232,13 +252,20 @@ def record(target, grab, halt, report, name,finish=None):
                         raise RuntimeError('Достигнут предел в 1500 действий. Запиши уровень по частям.')
                     if not frames:
                         raise RuntimeError('Первый клик сделан слишком рано. Подожди секунду после F6.')
+                    if pressed_at:
+                        raise RuntimeError('Записывай по одной кнопке за раз.')
+                    finish_step()
+                    prior=frames[-1][1]
+                    released=None
                     steps.append(p.teach(t,'left' if k==1 else 'right',pos,target.size,frames,watch))
+                    steps[-1]['target_view']=p.pack(p.detail(prior,p.point(pos,target.size)))
                     pressed_at[k] = (pos,t)
                     watch = None
                     report('status','Записано действий: %d. F9 — сохранить.' % len(steps))
                     frames.clear()
                     next_frame = 0.
             if k in pressed_at and not state:
+                released=t
                 origin, when = pressed_at.pop(k)
                 endpos = target.local()
                 if t-when>.65 or math.dist(origin,endpos)>25:
@@ -251,9 +278,145 @@ def record(target, grab, halt, report, name,finish=None):
         halt.wait(.004)
 
 
-def play(target, grab, halt, report, profile, threshold=.72):
+def guard(target,halt,pos=None):
+    if halt.is_set() or down(F9):
+        raise Stopped()
+    target.check()
+    if pos is not None and target.local()!=pos:
+        raise RuntimeError('Курсор перемещён вручную. Выполнение остановлено.')
+
+
+def aim_at(target,pos,halt,delay_ms=120):
+    """Wait for actual arrival, then hold the point continuously for the selected delay."""
+    delay=max(50,min(500,int(delay_ms)))/1000.
+    guard(target,halt)
+    target.aim(pos)
+    start=clock()
+    arrived=None
+    while True:
+        guard(target,halt)
+        actual=target.local()
+        now=clock()
+        if actual==pos:
+            if arrived is None:
+                arrived=now
+            if now-arrived>=delay:
+                return
+        elif arrived is not None:
+            raise RuntimeError('Курсор ушёл с цели во время паузы. Клик отменён.')
+        elif now-start>.65:
+            raise TimeoutError('Курсор не достиг нужной точки. Клик отменён.')
+        halt.wait(.008)
+
+
+def act(target,grab,halt,report,step,idx,threshold,retry,strict_result):
+    """Keep button delivery, visual confirmation, and retry as distinct events."""
+    for attempt in range(2):
+        guard(target,halt,step.pos)
+        frame=grab()
+        if not step.eligible(frame,threshold):
+            raise RuntimeError('Шаг %d. Цель изменилась перед нажатием. Клик отменён.' % idx)
+        report('status','Шаг %d. %s' % (idx,'Повторяю один раз…' if attempt else 'Нажимаю…'))
+        target.click(step,halt)
+        if not step.effect and not strict_result:
+            return False
+        start=clock()
+        stable=None
+        unchanged=True
+        limit=max(1.45,step.effect.delay*2+.6) if step.effect else 1.8
+        report('status','Шаг %d. Нажатие отправлено, жду изменения экрана.' % idx)
+        while clock()-start<limit:
+            halt.wait(.035)
+            guard(target,halt,step.pos)
+            img=grab()
+            t=clock()
+            if step.effect:
+                result=step.effect.state(img)
+            else:
+                before=p.detail(frame,step.anchor)
+                now=p.detail(img,step.anchor)
+                result='after' if p.dist2(now,before)>32**2 else 'unknown'
+            if result=='after':
+                unchanged=False
+                if stable is None:
+                    stable=t
+                if t-stable>=.075:
+                    report('status','Шаг %d. Изменение на экране подтверждено.' % idx)
+                    return True
+            else:
+                stable=None
+                if t-start>.15 and (result!='before' or not step.eligible(img,threshold)):
+                    unchanged=False
+        if not (retry and not attempt and unchanged and step.effect and step.button=='left'):
+            break
+    raise TimeoutError('Шаг %d. Нет ожидаемого изменения после клика. Попыток: %d.' %
+                       (idx,attempt+1))
+
+
+def adaptive(target,grab,halt,report,profile,threshold,retry,delay_ms):
+    policy=p.Policy(profile,threshold)
+    last=clock()
+    pos=None
+    while policy.pending:
+        first=policy.pending[0]
+        lead=profile.steps[first]
+        pause=lead.t-(profile.steps[first-1].t if first else 0)
+        # A purely static target carries no signal to skip a recorded wait.
+        delay=0 if lead.conditional else min(p.MAX_TIME,pause)
+        deadline=last+pause+p.TIMEOUT
+        candidate=None
+        seen=None
+        last_report=-1.
+        while True:
+            guard(target,halt,pos)
+            t=clock()
+            if t>deadline:
+                raise TimeoutError('Шаг %d. Нет однозначной доступной цели. Нажатие не отправлено.' % (first+1))
+            if t-last_report>.65:
+                report('status','По экрану  ·  осталось %d  ·  ищу доступную цель' % len(policy.pending))
+                last_report=t
+            if t<last+delay:
+                halt.wait(.025)
+                continue
+            frame=grab()
+            choice=policy.choose(frame)
+            if choice is None:
+                candidate=seen=None
+                halt.wait(.04)
+                continue
+            step=profile.steps[choice]
+            if candidate!=choice:
+                candidate=choice
+                seen=t
+                aim_at(target,step.pos,halt,delay_ms)
+                pos=step.pos
+                continue
+            if t-seen<.05:
+                halt.wait(.02)
+                continue
+            act(target,grab,halt,report,step,choice+1,threshold,retry,True)
+            policy.pending.remove(choice)
+            last=clock()
+            break
+    report('status','Проверяю итоговый экран…')
+    streak=0
+    until=clock()+max(0.,profile.end_time-profile.steps[-1].t)+p.TIMEOUT
+    while clock()<until:
+        guard(target,halt)
+        streak=streak+1 if profile.matches_end(grab()) else 0
+        if streak>=3:
+            return 'Подтверждено действий: %d. Финальный экран похож на образец.' % len(profile.steps)
+        halt.wait(.045)
+    raise TimeoutError('Действия подтверждены. Итоговый экран не совпал с примером.')
+
+
+def play(target, grab, halt, report, profile, threshold=.72, smart=False, retry=False,delay_ms=120):
     if (profile.target,profile.size)!=(target.kind,target.size):
         raise RuntimeError('Нужно то же приложение и размер поля %d × %d.' % profile.size)
+    if smart:
+        if profile.version<2:
+            raise ValueError('Для режима «По экрану» запиши новый пример или отключи этот режим.')
+        return adaptive(target,grab,halt,report,profile,threshold,retry,delay_ms)
     gate = p.Gate(profile,threshold)
     start = clock()
     aimed = False
@@ -268,9 +431,8 @@ def play(target, grab, halt, report, profile, threshold=.72):
             halt.wait(min(.016,gate.due-.20-t))
             continue
         if not aimed:
-            target.aim(gate.step.pos)
+            aim_at(target,gate.step.pos,halt,delay_ms)
             aimed = True
-            halt.wait(.032)
             continue
         if target.local()!=gate.step.pos:
             raise RuntimeError('Курсор перемещён вручную. Выполнение остановлено.')
@@ -282,7 +444,7 @@ def play(target, grab, halt, report, profile, threshold=.72):
             last_update=t
         if ready:
             fired = clock()-start
-            target.click(gate.step,halt)
+            act(target,grab,halt,report,gate.step,gate.index+1,threshold,retry,False)
             gate.advance(fired)
             aimed = False
         halt.wait(.012)

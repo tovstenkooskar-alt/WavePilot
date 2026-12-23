@@ -7,19 +7,20 @@ CENTERS = [(49,100),(123,100),(197,100),(271,100)]
 ORDER = (1,3,0,2)
 
 
-def boxes(index, active):
+def boxes(index, active, order=ORDER):
     final = index==len(ORDER)
     yield (0,0,320,180,END if final else BG)
     for i,(x,y) in enumerate(CENTERS):
-        state = DONE if i in ORDER[:index] else READY if active and i==ORDER[index] else TILE
+        state = DONE if i in order[:index] else READY if active and i==order[index] else TILE
         yield (x-31,y-27,x+31,y+27,state)
     if final:
-        yield (4,28,316,152,READY)
+        yield (4,4,316,64,READY)
+        yield (4,132,316,176,READY)
 
 
-def frame(index, active):
+def frame(index, active, order=ORDER):
     buf = bytearray(p.W*p.H*4)
-    for x0,y0,x1,y1,color in boxes(index,active):
+    for x0,y0,x1,y1,color in boxes(index,active,order):
         line = (bytes.fromhex(color[1:])[::-1]+bytes([0]))*(x1-x0)
         for y in range(y0,y1):
             start = (y*p.W+x0)*4
@@ -36,5 +37,7 @@ def example(size):
         block = frame(i,False)
         steps.append(p.teach(t,'left',pos,size,
                              [(t-.6,block),(t-.5,block),(t-.02,frame(i,True))]))
-    return p.Profile(dict(name='Учебный проход',version=1,target='practice',size=size,steps=steps,
+        after=frame(i+1,False)
+        p.learn_effect(steps[-1],size,frame(i,True),t+.075,[(t+.19,after),(t+.29,after)])
+    return p.Profile(dict(name='Учебный проход',version=2,target='practice',size=size,steps=steps,
                           end_time=3.1,end=p.pack(p.scene(frame(4,False)))))

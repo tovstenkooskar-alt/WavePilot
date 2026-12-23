@@ -35,7 +35,7 @@ def icon(size=64):
 
 
 (app/'wave.ico').write_bytes(icon())
-for name in ['WavePilot.pyw','pilot.py','winpilot.py','practice.py','check.py','README.txt']:
+for name in ['WavePilot.pyw','pilot.py','winpilot.py','practice.py','night.py','hud.json','check.py','README.txt']:
     shutil.copyfile(name,app/name)
 for name in ['LICENSE-tcl.txt','LICENSE-tk.txt','ThirdParty.txt']:
     shutil.copyfile(name,lic/name)
@@ -70,7 +70,7 @@ with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=7) as z:
 build('Setup',out/'WavePilot-Setup.exe','/r:Microsoft.CSharp.dll','/r:System.IO.Compression.dll',
       '/r:System.IO.Compression.FileSystem.dll','/resource:'+str(archive)+',Payload')
 with zipfile.ZipFile(out/'WavePilot-Source.zip','w',zipfile.ZIP_DEFLATED) as z:
-    for name in ['WavePilot.pyw','pilot.py','winpilot.py','practice.py','check.py','README.txt','ThirdParty.txt',
+    for name in ['WavePilot.pyw','pilot.py','winpilot.py','practice.py','night.py','hud.json','check.py','README.txt','ThirdParty.txt',
                  'Start.cs','Setup.cs','build.py','LICENSE-tk.txt','LICENSE-tcl.txt']:
         z.write(name,name)
     z.write(app/'wave.ico','wave.ico')
