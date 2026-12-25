@@ -4,7 +4,8 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Forms;
 [assembly: AssemblyTitle("WavePilot")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyInformationalVersion("2.1.0")]
 class Start {
     [STAThread] static int Main(string[] args) {
         string dir=AppDomain.CurrentDomain.BaseDirectory;
@@ -13,11 +14,16 @@ class Start {
             string script=Path.Combine(dir,"WavePilot.pyw");
             if(!File.Exists(path) || !File.Exists(script))
                 throw new IOException("Извлеките все файлы сборки в одну папку.");
-            if(args.Length==1 && args[0]=="--verify") return 0;
-            var start=new ProcessStartInfo(path,"-B -I \""+script+"\"");
+            bool verify=args.Length==1 && args[0]=="--verify";
+            var start=new ProcessStartInfo(path,"-B -I \""+script+"\""+(verify ? " --verify" : ""));
             start.UseShellExecute=false;
             start.WorkingDirectory=dir;
-            Process.Start(start);
+            using(var child=Process.Start(start)) {
+                if(verify) {
+                    if(!child.WaitForExit(30000)) { child.Kill(); return 1; }
+                    return child.ExitCode;
+                }
+            }
             return 0;
         } catch(Exception e) {
             if(args.Length==0) MessageBox.Show(e.Message,"WavePilot");

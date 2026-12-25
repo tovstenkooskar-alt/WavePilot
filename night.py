@@ -73,6 +73,86 @@ def money(cash):
     return int(tokens) if tokens and (len(tokens)==1 or tokens[0]!='0') else None
 
 
+def _glyph_box(points):
+    xs,ys=zip(*points)
+    return min(xs),max(xs),min(ys),max(ys)
+
+
+def _glyph_mask(points,cols=14,rows=18):
+    x0,x1,y0,y1=_glyph_box(points)
+    return sum(1<<(y*cols+x) for y in range(rows) for x in range(cols)
+               if (x0+(2*x+1)*(x1-x0+1)//(2*cols),
+                   y0+(2*y+1)*(y1-y0+1)//(2*rows)) in points)
+
+
+def _legacy_glyph(value):
+    value>>=4
+    return {(x,y) for y in range(18) for x in range(18) if value>>((17-y)*18+x)&1}
+
+
+_RESPONSIVE_DIGITS={name:tuple(_glyph_mask(_legacy_glyph(d)) for d in glyphs)
+                    for name,glyphs in DIGITS.items()}
+
+
+def money_responsive(cash,width,height):
+    """Read one central green dollar amount despite viewport UI scaling."""
+    if not (32<=width<=320 and 24<=height<=180 and len(cash)==4*width*height):
+        return None
+    cols={}
+    for y in range(height):
+        for x in range(width):
+            at=4*(y*width+x)
+            if green(*cash[at:at+3]):
+                cols.setdefault(x,set()).add(y)
+    if not cols:
+        return None
+    xs=sorted(cols)
+    if (xs[0]<2 or xs[-1]>=width-2 or not .42*width<(xs[0]+xs[-1])/2<.58*width):
+        return None
+    groups=[]
+    for x in xs:
+        if not groups or groups[-1][-1]+1<x:
+            groups.append([])
+        groups[-1].append(x)
+    if not 2<=len(groups)<=8:
+        return None
+    marks=[{(x,y) for x in group for y in cols[x]} for group in groups]
+    boundaries=[_glyph_box(m) for m in marks]
+    main=boundaries[0]
+    h=main[3]-main[2]+1
+    if not (.25*height<=h<=.56*height and .34*height<=(main[2]+main[3])/2<=.68*height):
+        return None
+    options=[]
+    for i,(m,(l,r,t,b)) in enumerate(zip(marks,boundaries)):
+        w,hh=r-l+1,b-t+1
+        if w<max(2,.25*h) or w>1.36*h:
+            return None
+        shape=_glyph_mask(m)
+        if i==0:
+            chars='$'
+        elif hh<=.60*h and t>=main[2]+.45*h and abs(b-main[3])<=.29*h:
+            chars=','
+        elif abs(t-main[2])<=.20*h and abs(b-main[3])<=.20*h:
+            chars='0123456789'
+        else:
+            return None
+        ranked=sorted((min((shape^ref).bit_count() for ref in _RESPONSIVE_DIGITS[c]),c)
+                      for c in chars)
+        best,ch=ranked[0]
+        if best>{'$':48,',':58}.get(ch,42) or (len(ranked)>1 and ranked[1][0]-best<16):
+            return None
+        options.append(ch)
+    tokens=''.join(options[1:])
+    if ',' in tokens:
+        parts=tokens.split(',')
+        if len(parts)!=2 or not 1<=len(parts[0])<=3 or len(parts[1])!=3:
+            return None
+        tokens=''.join(parts)
+    if not 1<=len(tokens)<=6 or (len(tokens)>1 and tokens[0]=='0'):
+        return None
+    return int(tokens)
+
+
 def panel_level(panel,price):
     title=mask(panel,240,range(2,231,2),range(17,41,2),lambda b,g,r:min(b,g,r)>140)
     if (title^NAME).bit_count()>118:
@@ -284,7 +364,7 @@ class Controller:
 
 
 def run(target,capture,halt,report,delay_ms=120,retry=False):
-    from winpilot import guard,aim_at
+    from winpilot import guard,aim_at,FocusLost,wait_focus
     if target.kind!='roblox' or target.size!=(1920,1080):
         raise ValueError('Ночь 1 рассчитана на игровую область Roblox 1920 × 1080.')
     control=Controller(retry)
@@ -292,23 +372,37 @@ def run(target,capture,halt,report,delay_ms=120,retry=False):
     last=-1
     pos=None
     while True:
-        guard(target,halt,pos)
-        observation=observe(capture.grab(),capture.region(810,195,300,55),
-                            capture.region(1536,325,240,93),capture.region(1440,720,150,104))
-        t=time.perf_counter()-start
-        action=control.decide(t,observation)
-        if action:
-            kind,point=action
+        try:
             guard(target,halt,pos)
-            if kind=='done':
-                return 'Распознан экран победы. Подтверждено действий: %d.' % control.confirmed
-            if kind=='aim':
-                aim_at(target,point,halt,delay_ms)
-                pos=point
-            elif kind=='click':
-                if point!=pos:
-                    raise RuntimeError('Точка клика изменилась.')
-                target.click(SimpleNamespace(pos=pos,button='left',hold=.085),halt)
+            observation=observe(capture.grab(),capture.region(810,195,300,55),
+                                capture.region(1536,325,240,93),capture.region(1440,720,150,104))
+            t=time.perf_counter()-start
+            previous=control.phase,control.since
+            action=control.decide(t,observation)
+            if action:
+                kind,point=action
+                if kind=='done':
+                    return 'Распознан экран победы. Подтверждено действий: %d.' % control.confirmed
+                if kind=='aim':
+                    aim_at(target,point,halt,delay_ms)
+                    pos=point
+                elif kind=='click':
+                    if point!=pos:
+                        raise RuntimeError('Точка клика изменилась.')
+                    try:
+                        guard(target,halt,pos)
+                        target.click(SimpleNamespace(pos=pos,button='left',hold=.085),halt)
+                    except FocusLost:
+                        # press() advanced the phase but mouse-down was never sent.
+                        control.actions.pop()
+                        control.phase,control.since=previous
+                        raise
+        except FocusLost:
+            start+=wait_focus(target,halt,report)
+            control.focus=pos=None
+            control.good=control.wins=0
+            control.unchanged=False
+            continue
         if t-last>.25:
             report('status',control.message)
             last=t

@@ -1,12 +1,26 @@
 import sys, subprocess, zipfile, shutil, struct, os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from pilot import VERSION
 
 work=Path(__file__).resolve().parent
 os.chdir(work)
 src=Path(sys.base_prefix)
-out=work/'dist'
+if os.name!='nt' or sys.version_info[:2]!=(3,15) or struct.calcsize('P')!=8:
+    raise SystemExit('Для сборки нужен обычный CPython 3.15 x64 на Windows с Tcl/Tk 9.')
+for name in ('Start.cs','Setup.cs'):
+    code=Path(name).read_text(encoding='utf-8')
+    if (f'AssemblyVersion("{VERSION}.0")' not in code or
+            f'AssemblyInformationalVersion("{VERSION}")' not in code):
+        raise ValueError(f'Проверь версию {VERSION} в {name}')
+out=work/'dist'/('WavePilot-'+VERSION)
 out.mkdir(parents=True,exist_ok=True)
-app=work/'package'
+# Never include stale files from older builds or local test profiles.
+scratch=work/'scratch'
+scratch.mkdir(exist_ok=True)
+staging=TemporaryDirectory(dir=scratch)
+app=Path(staging.name)
 rt=app/'runtime'
 rt.mkdir(exist_ok=True,parents=True)
 lic=app/'licenses'
@@ -35,7 +49,8 @@ def icon(size=64):
 
 
 (app/'wave.ico').write_bytes(icon())
-for name in ['WavePilot.pyw','pilot.py','winpilot.py','practice.py','night.py','hud.json','check.py','README.txt']:
+files=['WavePilot.pyw','pilot.py','winpilot.py','director.py','cardhud.py','check_strategy.py','check_director.py','placement.py','map_calibration.py','tracking.py','practice.py','night.py','hud.json','check.py','check_regressions.py','check_calibration.py','check_easy_record.py','check_later_reveal.py','README.txt']
+for name in files:
     shutil.copyfile(name,app/name)
 for name in ['LICENSE-tcl.txt','LICENSE-tk.txt','ThirdParty.txt']:
     shutil.copyfile(name,lic/name)
@@ -45,6 +60,10 @@ for name in ['python.exe','pythonw.exe','python315.dll','python3.dll','vcruntime
 for name in ['_tkinter.pyd','_queue.pyd','_ctypes.pyd','libffi-8.dll','tcl90.dll','tcl9tk90.dll',
              'zlib1.dll','libtommath.dll','unicodedata.pyd','select.pyd']:
     shutil.copyfile(src/'DLLs'/name,rt/name)
+# Some Tcl/Tk distributions embed their scripts. Others ship them in a
+# separate tree, and the DLLs alone cannot create a Tk window on a clean PC.
+if (src/'tcl').is_dir():
+    shutil.copytree(src/'tcl',rt/'tcl')
 lib=src/'Lib'
 with zipfile.ZipFile(rt/'python315.zip','w',zipfile.ZIP_DEFLATED) as z:
     for f in lib.glob('*.py'):
@@ -58,21 +77,28 @@ with zipfile.ZipFile(rt/'python315.zip','w',zipfile.ZIP_DEFLATED) as z:
 csc=Path(os.environ['SystemRoot'])/'Microsoft.NET'/'Framework64'/'v4.0.30319'/'csc.exe'
 def build(name,output,*opts):
     subprocess.run([str(csc),'/nologo','/target:winexe','/optimize+','/platform:anycpu','/codepage:65001',
-                    '/win32icon:package/wave.ico','/r:System.Windows.Forms.dll',
+                    '/win32icon:'+str(app/'wave.ico'),'/r:System.Windows.Forms.dll',
                     '/out:'+str(output),*opts,name+'.cs'],check=True)
 
 build('Start',app/'WavePilot.exe')
+# Fail before creating distributables if the self-contained GUI cannot start.
+subprocess.run([str(app/'WavePilot.exe'),'--verify'],cwd=app,check=True,timeout=40)
 archive=out/'WavePilot-Portable.zip'
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=7) as z:
     for f in sorted(app.rglob('*')):
-        if f.is_file() and '__pycache__' not in f.parts and 'scratch' not in f.parts:
+        if f.is_file() and '__pycache__' not in f.relative_to(app).parts:
             z.write(f,f.relative_to(app).as_posix())
 build('Setup',out/'WavePilot-Setup.exe','/r:Microsoft.CSharp.dll','/r:System.IO.Compression.dll',
       '/r:System.IO.Compression.FileSystem.dll','/resource:'+str(archive)+',Payload')
 with zipfile.ZipFile(out/'WavePilot-Source.zip','w',zipfile.ZIP_DEFLATED) as z:
-    for name in ['WavePilot.pyw','pilot.py','winpilot.py','practice.py','night.py','hud.json','check.py','README.txt','ThirdParty.txt',
-                 'Start.cs','Setup.cs','build.py','LICENSE-tk.txt','LICENSE-tcl.txt']:
+    for name in files+['ThirdParty.txt',
+                 'Start.cs','Setup.cs','build.py','camera_benchmark.py','calibration_probe.py','calibration_import.py','CALIBRATION.md','LICENSE-tk.txt','LICENSE-tcl.txt','README.md',
+                 'WavePilot.code-workspace','.vscode/tasks.json','.gitignore','.gitattributes']:
         z.write(name,name)
     z.write(app/'wave.ico','wave.ico')
 shutil.copyfile('README.txt',out/'WavePilot.txt')
-print('Created',[(f.name,f.stat().st_size) for f in out.iterdir()])
+staging.cleanup()
+print('Created',out,[(f.name,f.stat().st_size) for f in out.iterdir()])
+
+
+

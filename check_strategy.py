@@ -1,0 +1,62 @@
+"""Offline strategy tests. No system input, real game or user profile required."""
+import director as d
+import cardhud
+import winpilot as w
+from types import SimpleNamespace
+from check_regressions import substitute
+
+def board():
+    raw=bytearray(bytes([29,39,51,0])*(320*180))
+    for y in range(60,112):
+        for x in range(42,270):
+            if y<73 or x<56 or (y>98 and x<190):
+                k=4*(320*y+x)
+                raw[k:k+3]=bytes([76,76,76])
+    return bytes(raw)
+
+class Scene:
+    angle=0
+    size=(1920,1080)
+    def __init__(self):
+        self.open=board()
+        self.closed=bytes(320*180*4)
+        self.target=self
+    def grab(self):
+        return self.open if self.angle==2 else self.closed
+    def turn(self,target,halt,pos,value):
+        self.angle+=1 if value>0 else -1
+    def region(self,x,y,width,height):
+        return bytes(4*width*height)
+    def check(self):pass
+    def wait(self,t):pass
+    def is_set(self):return False
+
+def run():
+    scene=Scene()
+    assert cardhud.read(scene,(138,160)) is None
+    assert d.survey(scene.closed)[1]
+    _,blocked,road=d.survey(scene.open)
+    assert not blocked and len(road)>40
+    a=d.strongholds(road,[])[0][1]
+    b=d.strongholds(road,[a])[0][1]
+    assert d.distance(a,b)>=15
+    assert all(5<=min(d.distance(r,q) for r in road)<=26 for q in (a,b))
+    profile=SimpleNamespace(steps=[SimpleNamespace(anchor=(120,160)),SimpleNamespace(spend=173)])
+    plan=[d.Goal('buy',1,None)]
+    e=d.Match(profile,plan,scene,scene.grab,scene,lambda *a:None,.72,80,False,True,None)
+    e.board=lambda f:True
+    with substitute(w,turn_camera=scene.turn,stop_key=lambda:False):
+        assert not e.scout(scene.closed) and scene.angle==0
+        e.turn=True
+        assert e.scout(scene.closed) and scene.angle==2
+        e.next_price.clear()
+        seq=iter([801,802,2450,2450])
+        with substitute(cardhud,read=lambda *a:next(seq)):
+            e.price_check(1)
+            assert e.prices[1]==173
+            e.next_price.clear()
+            e.price_check(1)
+            assert e.prices[1]==2450 and e.choose(2449) is None and e.choose(2450)==plan[0]
+    print('OK: blocked view, camera opt-out, return to best angle, road coverage, stable and conflicting prices')
+
+if __name__=='__main__':run()
