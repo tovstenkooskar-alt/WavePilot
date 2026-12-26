@@ -145,6 +145,56 @@ def lanes(field):
         return result
     color_path=stretches(colored)
     bands=color_path if len(color_path)>=45 else stretches(bands|colored)
+    # The shoulders of a tight zigzag can be mistaken for the road.
+    # Trace the same saturated surface through bends and shadows. Require
+    # multiple independent strip samples and reject broad, solid regions.
+    def chroma(c):
+        delta=max(c)-min(c)
+        if delta<37 or delta<.42*max(c):return None
+        return tuple(round((v-min(c))*8/delta) for v in c)
+    seeds=Counter(chroma(samples[q]) for q in bands)
+    seeds.pop(None,None)
+    # At high zoom-out a bend may be too short to pass the long
+    # straight-strip test. Look for repeated narrow cross sections.
+    thin=set()
+    for (x,y),c in samples.items():
+        key=chroma(c)
+        if not key or not (24<=x<=296 and 50<=y<=134):continue
+        for u,v in ((3,0),(0,3),(3,3),(3,-3)):
+            a,b=samples.get((x+u*2,y+v*2)),samples.get((x-u*2,y-v*2))
+            if a and b and difference(a,b)<114 and min(difference(a,c),difference(b,c))>105:
+                thin.add((x,y))
+                break
+    narrow=Counter(chroma(samples[q]) for q in thin)
+    if narrow and narrow.most_common(1)[0][1]>=max(14,max(seeds.values(),default=0)):
+        seeds=narrow
+    if seeds:
+        tone=seeds.most_common(1)[0][0]
+        def matches(c):
+            key=chroma(c)
+            return key and sum(abs(u-v) for u,v in zip(key,tone))<=2
+        support={q for q in bands|thin if matches(samples[q])}
+        if len(support)>=12:
+            level=sorted(max(samples[q]) for q in support)[len(support)//2]
+            mask={q for q,c in samples.items() if 24<=q[0]<=296 and 50<=q[1]<=134
+                  and .56*level<=max(c)<=1.58*level and matches(c)}
+            traced=set()
+            while mask:
+                group=[mask.pop()]
+                for x,y in group:
+                    for dx in (-6,-3,0,3,6):
+                        for dy in (-6,-3,0,3,6):
+                            q=x+dx,y+dy
+                            if q in mask:
+                                mask.remove(q)
+                                group.append(q)
+                if len(group)<20 or len(support.intersection(group))<4:continue
+                group=set(group)
+                interior=sum(all((x+i,y+j) in group for i,j in ((9,0),(-9,0),(0,9),(0,-9))) for x,y in group)
+                if interior<.22*len(group):traced.update(group)
+            if len(traced)>=max(50,min(85,len(bands)*.8)) and len(traced&support)>=.6*len(support):
+                return {q for q in traced if sum((q[0]+a,q[1]+b) in traced
+                        for a in (-3,0,3) for b in (-3,0,3))>=3}
     return {(x,y) for x,y in bands if sum((x+a,y+b) in bands for a in (-3,0,3)
             for b in (-3,0,3))>=4}
 
@@ -197,13 +247,21 @@ def route_ends(road):
 
 def defense_zones(road):
     zones=[]
-    for points,tips in networks(road):
-        if len(tips)==2:
+    groups=networks(road)
+    for points,tips in groups:
+        # A joined fork can look like one folded strip when the common
+        # stem is short or hidden. Protect both distant ends independently.
+        xs,ys=zip(*points)
+        span=max(xs)-min(xs)+1.4*(max(ys)-min(ys))
+        folded=(len(groups)==1 and len(tips)==2 and span>=125
+                and distance(*tips)<.75*span and distance(*tips)>40)
+        if len(tips)==2 and not folded:
             zones.append(points)
             continue
         # Split a joined network by graph distance, not screen direction.
         owner={(x//7,y//7):i for i,(x,y) in enumerate(tips)}
         cells={(x//7,y//7) for x,y in points}
+        depth=dict.fromkeys(owner,0)
         queue=list(owner)
         for x,y in queue:
             for i in (-1,0,1):
@@ -211,9 +269,16 @@ def defense_zones(road):
                     q=x+i,y+j
                     if q in cells and q not in owner:
                         owner[q]=owner[x,y]
+                        depth[q]=depth[x,y]+1
                         queue.append(q)
         for i in range(len(tips)):
             arm={q for q in points if owner[q[0]//7,q[1]//7]==i}
+            if folded and arm:
+                # The shared stretch near the fork does not establish that
+                # the outer bends leading to each exit have defenders.
+                radius=max(depth[x//7,y//7] for x,y in arm)*.6
+                outer={q for q in arm if depth[q[0]//7,q[1]//7]<=radius}
+                if len(outer)>=15:arm=outer
             if len(arm)>=12:zones.append(arm)
     return zones
 
@@ -275,14 +340,31 @@ def survey(frame):
     return score,blocked,road
 
 
+def zone_load(road,occupied):
+    zones=defense_zones(road)
+    def covers(q,zone):
+        return sum(distance(q,r)<=23 for r in zone)>=5
+    loads=[sum(covers(q,z) for q in occupied) for z in zones]
+    def hits(q):
+        return [n for n,z in zip(loads,zones) if covers(q,z)]
+    return loads,hits
+
+
+def prioritize(points,road,occupied):
+    if not occupied or not road:return points
+    loads,hits=zone_load(road,occupied)
+    if len(set(loads))<2:return points
+    low=min(loads)
+    # Keep alternatives for obstructed lanes, but try the underdefended
+    # side before a recorded spot or a local retry on a crowded side.
+    return sorted(points,key=lambda q:low not in hits(q))
+
+
 def strongholds(road,occupied):
     # Reward a long segment, a bend, or two parallel stretches in range.
     # Reuse of covered ground has diminishing returns.
     if len(road)<10:return []
-    zones=defense_zones(road)
-    def covers(q,zone):
-        return sum(distance(q,r)<=23 for r in zone)>=5
-    coverage=[sum(covers(q,z) for q in occupied) for z in zones]
+    coverage,loads_at=zone_load(road,occupied)
     fresh={r for r in road if all(distance(r,u)>25 for u in occupied)}
     result=[]
     cells={(x//18,y//14) for x,y in road}
@@ -297,12 +379,12 @@ def strongholds(road,occupied):
             arcs={(round((a-x)/10),round((b-y)/8)) for a,b in close}
             if len(arcs)<3:continue
             score=len(arcs)*2+sum(1 if r in fresh else .4 for r in close)
-            if len(zones)>1:
-                hits=[n for n,z in zip(coverage,zones) if covers(q,z)]
+            if len(coverage)>1:
+                hits=loads_at(q)
                 if not hits:continue
                 # Prioritize the least protected lane even when another
                 # lane is wider. Reward a site covering several approaches.
-                score=min(100,score)+160/(1+min(hits))**2+48*sum(1/(1+n) for n in sorted(hits)[1:])
+                score=min(100,score)+160*(min(hits)==min(coverage))+32*sum(1/(1+n) for n in sorted(hits)[1:])
             result.append((score,q))
     return sorted(result,reverse=True)
 
@@ -319,10 +401,6 @@ def sites(origin,field,occupied,variant=0):
     x,y=origin
     occupied=list(occupied)
     road=[r for r in lanes(field) if distance(r,origin)<=62]
-    zones=defense_zones(road)
-    def covers(q,zone):
-        return sum(distance(q,r)<=23 for r in zone)>=5
-    coverage=[sum(covers(q,z) for q in occupied) for z in zones]
     fresh={r for r in road if all(distance(r,u)>24 for u in occupied)}
     choices=[]
     for dx in range(-30,31,5):
@@ -391,6 +469,7 @@ class Match:
         self.receipt=None
         self.upgrade_sent={}
         self.attempt={}
+        self.rejected={}
         self.shift=None
         self.bound={}
         self.badge_scan=0
@@ -727,6 +806,7 @@ class Match:
         if not points:
             points=[q for _,q in ranked] or sites((max(30,min(290,a)),max(48,min(118,b))),base,occupied,self.variant)
             if not points:return []
+        points=prioritize(points,self.layout,occupied)
         self.report('log','Сектор %d · центр %s · приоритет %s · цена %s'%(
             i+1,origin,points[0],self.prices.get(i,'неизвестна')))
         return points
@@ -759,6 +839,19 @@ class Match:
         old=p.response(base,q)
         if sum(m.green(old,3*(y*32+x)) for y in range(3,11) for x in range(13,20))>3:return False
         return sum(abs(u-3*unit)<=unit and v>=4*unit for u,v in green)>=unit
+
+    def blocked_site(self,q):
+        now=w.clock()
+        self.rejected={a:t for a,t in self.rejected.items() if t>now}
+        return any(distance(q,a)<8 for a in self.rejected)
+
+    def reject_preview(self,q,base,f):
+        # Compare against the pre-selection image so red roads and scenery
+        # are not mistaken for rejected previews.
+        a,b=p.response(base,q),p.response(f,q)
+        red=sum(b[j+2]>85 and b[j+2]>max(b[j],b[j+1])*1.6 and b[j+2]>a[j+2]+36
+                for y in range(1,11) for x in range(12,21) for j in [3*(32*y+x)])
+        self.rejected[q]=w.clock()+(12 if red>=3 else 2)
 
     def buy(self,i):
         card,a=self.steps[i-1:i+1]
@@ -798,6 +891,7 @@ class Match:
         if (n and n%12==0 and self.turn and not self.units and not self.unverified
                 and self.rezoom<2 and isinstance(getattr(self.grab,'__self__',None),w.Capture)):
             self.rezoom+=1
+            self.rejected.clear()
             w.adjust_view(self.target,self.halt,self.pos,wheel=2)
             fresh=self.frame(.2)
             self.report('log','Не вижу силуэт · приближаю камеру и проверяю дорогу заново.')
@@ -821,6 +915,8 @@ class Match:
             self.candidates=self.sector(i,fresh)
             self.pending=i,fresh
             if self.turn and not self.candidates and not self.units and not self.unverified and isinstance(getattr(self.grab,'__self__',None),w.Capture):
+                self.rejected.clear()
+                self.shift=None
                 w.turn_camera(self.target,self.halt,self.pos,55)
             if not self.candidates and not self.unlimited:
                 raise w.Stalled('Дорога не распознана после изменения масштаба.')
@@ -838,15 +934,23 @@ class Match:
                       and (not self.layout or in_range((x,y),self.layout))]
                 more.sort(key=lambda q:distance(q,(ox,oy)))
             if more:
-                candidates[:]=more+candidates
+                candidates[:]=prioritize(more+candidates,self.layout,occupied)
                 offset=n%len(candidates)
                 if offset:candidates[:]=candidates[-offset:]+candidates[:-offset]
                 self.report('log','Повтор установки %d · новых точек %d'%(i+1,len(more)))
+        moved=False
         for k in range(n,n+12):
-            q=candidates[k%len(candidates)]
-            if self.layout and not in_range(q,self.layout):
-                self.attempt[i]=k+1
-                continue
+            slot=k%len(candidates)
+            if self.layout:
+                choice=next((j for offset in range(len(candidates))
+                             for j in [(slot+offset)%len(candidates)]
+                             if in_range(candidates[j],self.layout) and not self.blocked_site(candidates[j])),None)
+                if choice is None:
+                    self.attempt[i]=n+12
+                    break
+                candidates[slot],candidates[choice]=candidates[choice],candidates[slot]
+            q=candidates[slot]
+            moved=True
             spot=self.move(a,q)
             self.aim(spot)
             f=self.frame(.10)
@@ -860,6 +964,7 @@ class Match:
                     self.pending=None
                 return False
             if not self.preview(f,base,q):
+                if self.layout:self.reject_preview(q,base,f)
                 continue
             cash=w.balance(self.grab)
             marker=w.native_base(self.grab,spot.pos)
@@ -874,6 +979,15 @@ class Match:
             self.press(spot)
             self.report('log','Покупка %d · точка %s, баланс %s'%(i+1,q,cash))
             return self.settle(i,base)
+        if not moved and self.layout:
+            # Do not spin over the same rejected neighborhood. Survey the
+            # current field, keeping the pending card and receipt intact.
+            fresh=self.frame(.35)
+            new=lanes(fresh)
+            if new:
+                self.layout=new
+                self.candidates=self.sector(i,fresh)
+            self.report('status','Участок недоступен. Проверяю другие места вдоль дороги.')
         return False
 
     def settle(self,i,base):

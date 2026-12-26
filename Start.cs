@@ -4,8 +4,8 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Forms;
 [assembly: AssemblyTitle("WavePilot")]
-[assembly: AssemblyVersion("2.5.0.0")]
-[assembly: AssemblyInformationalVersion("2.5.0")]
+[assembly: AssemblyVersion("2.5.1.0")]
+[assembly: AssemblyInformationalVersion("2.5.1")]
 class Start {
     [STAThread] static int Main(string[] args) {
         string dir=AppDomain.CurrentDomain.BaseDirectory;

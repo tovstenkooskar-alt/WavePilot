@@ -30,6 +30,23 @@ def roads():
     for _ in range(4):units.append(d.strongholds(cross,units)[0][1])
     assert all(any(sum(d.distance(q,x)<=23 for x in z)>=5 for q in units) for z in d.defense_zones(cross))
 
+def folded_route(frame):
+    road=d.lanes(frame)
+    zones=d.defense_zones(road)
+    assert len(zones)==2
+    # Deliberately replay the same crowded sector. Verify actual candidate
+    # order, including the override for a familiar recorded location.
+    recorded=next(q for _,q in d.strongholds(road,[]) if d.in_range(q,road))
+    game=SimpleNamespace(layout=road,prices={},units={},unverified={},shift=(0,0),exact=True,
+                         steps=[SimpleNamespace(anchor=recorded)],variant=0,
+                         grab=lambda:frame,report=lambda *args:None)
+    for i in range(4):
+        positions=d.Match.sector(game,0,frame)
+        assert positions and d.in_range(positions[0],road)
+        game.units[i]=positions[0]
+        if i%2:assert d.zone_load(road,list(game.units.values()))[0]==[i//2+1]*2
+    print('Folded road, recorded sector:',list(game.units.values()))
+
 def outcomes():
     target=SimpleNamespace(kind='roblox',size=(1920,1080))
     reader=SimpleNamespace(close=lambda:None)
@@ -73,4 +90,17 @@ if __name__=='__main__':
     roads()
     outcomes()
     if len(sys.argv)>1:screenshots(Path(sys.argv[1]))
+    for path in sys.argv[2:]:folded_route(Path(path).read_bytes())
+    match=SimpleNamespace(rejected={})
+    blank=bytes(320*180*4)
+    bad=bytearray(blank)
+    for y in range(74,81):
+        k=4*(320*y+200)
+        bad[k:k+3]=bytes([2,10,170])
+    with substitute(w,clock=lambda:1):
+        d.Match.reject_preview(match,(200,80),blank,bad)
+    with substitute(w,clock=lambda:6):
+        assert d.Match.blocked_site(match,(204,81)) and not d.Match.blocked_site(match,(155,85))
+    with substitute(w,clock=lambda:16):
+        assert not d.Match.blocked_site(match,(200,80))
     print('OK: unequal, mirrored, shared and branching roads, autonomous win/loss')
