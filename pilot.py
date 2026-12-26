@@ -4,7 +4,7 @@ import json
 import math
 import time
 
-VERSION = '2.5.1'
+VERSION = '2.6.9'
 W, H = 320, 180
 LIMIT = 1500
 MAX_FILE_SIZE = 18_000_000

@@ -506,8 +506,10 @@ def balance(grab):
     badge_w=min(320,round(width*208/2048))
     badge_h=min(180,round(height*56/1152))
     top=round(height*194/1152)
-    amount=night.money_responsive(capture.region((width-badge_w)//2,top,badge_w,badge_h),
-                                  badge_w,badge_h)
+    raw=capture.region((width-badge_w)//2,top,badge_w,badge_h)
+    amount=night.money_responsive(raw,badge_w,badge_h)
+    if amount is None:
+        amount=night.hud_amount(raw,badge_w,badge_h)
     if amount is not None or (width,height)!=(1920,1080):
         return amount
     return night.money(capture.region(width//2-150,195,300,55))
@@ -2007,6 +2009,10 @@ def replay_dialog(frame,size,width=1280,*,partial=False):
         return frame[i+2]>=200 and 130<frame[i+1]<230 and frame[i]<100
     def red(i):
         return frame[i+2]>155 and max(frame[i],frame[i+1])<75
+    def lobby_border(i):
+        # Before voting, BACK TO LOBBY is dimmed like YES. Keep the
+        # brighter threshold for the outcome banner itself.
+        return frame[i+2]>=90 and frame[i+2]>max(frame[i],frame[i+1])*2
     def white(i):
         return min(frame[i:i+3])>175
     def green(i):
@@ -2068,7 +2074,7 @@ def replay_dialog(frame,size,width=1280,*,partial=False):
     for y in range(height//2,height-10):
         start=None
         for x in range(width//2-30,9*width//10):
-            if red(4*(y*width+x)):
+            if lobby_border(4*(y*width+x)):
                 if start is None:
                     start=x
                 continue
@@ -2089,7 +2095,7 @@ def replay_dialog(frame,size,width=1280,*,partial=False):
             u,v,r,b=box(325,1028,620,1113)
             if u<0 or b>=height or y<200*vertical:
                 continue
-            if not any(sum(red(4*(row*width+t)) for t in range(left,x))>=.8*w
+            if not any(sum(lobby_border(4*(row*width+t)) for t in range(left,x))>=.8*w
                        for row in range(max(y+3,b-4),min(height,b+3))):
                 continue
             # The victory banner is higher relative to the buttons.
@@ -2117,7 +2123,43 @@ def replay_dialog(frame,size,width=1280,*,partial=False):
 
     if partial:
         if not checked:found=banner()
-        if found:return found,None
+        if found:
+            # Endless rewards can move Play Again independently of the
+            # title. Locate the paired buttons by their own frames and YES.
+            import night
+            yes_mask=0x7e3f0187e3f01880030180003018783f01806030640603066f83f181
+            for top in range(height//2,height-10):
+                first=None
+                for x in range(width//10,width*3//5):
+                    if green(4*(top*width+x)):
+                        if first is None:first=x
+                        continue
+                    if first is None:continue
+                    l=first
+                    first=None
+                    span=x-l
+                    if not width*.045<span<width*.28:continue
+                    cx=(l+x)//2
+                    if not .25*width<cx<.51*width:continue
+                    h=round(span*.29*height*size[0]/(width*size[1]))
+                    if h<11 or top+h>=height:continue
+                    def edge(test,y,left):
+                        return sum(test(4*(y*width+t)) for t in range(left,left+span))>.68*span
+                    right=l+round(span*1.30)
+                    if right+span>width:continue
+                    if not any(edge(lobby_border,y,right) for y in range(top-h//6,top+h//6+1)):continue
+                    bottom=next((y for y in range(top+round(.76*h),min(height,top+round(1.24*h)))
+                                 if edge(green,y,l)),None)
+                    if not bottom or not any(edge(lobby_border,y,right) for y in range(bottom-h//5,min(height,bottom+h//5+1))):continue
+                    cy=(top+bottom)//2
+                    ink={(a,b) for b in range(cy-h//3,cy+h//3+1)
+                         for a in range(cx-span//4,cx+span//4) if green(4*(b*width+a))}
+                    if len(ink)<20:continue
+                    x0,x1,y0,y1=night._glyph_box(ink)
+                    if not .19*span<x1-x0<.41*span or abs(x0+x1-2*cx)>.09*span:continue
+                    if (night._glyph_mask(ink,28,8)^yes_mask).bit_count()>55:continue
+                    return found,(round(cx*size[0]/width),round(cy*size[1]/height))
+            return found,None
 
 
 def read_result(reader,size):
@@ -2137,7 +2179,13 @@ def await_retry(target,grab,halt,report,profile,threshold,read,enabled,expected=
     pos=None
     while True:
         try:
-            guard(target,halt,pos)
+            if expected and pos is not None and not clicked:
+                guard(target,halt)
+                if target.local()!=pos:
+                    wait_focus(target,halt,report,'Курсор сместился при ожидании YES. F7 — продолжить проверку. End — стоп.')
+                    previous=pos=None
+                    continue
+            guard(target,halt,None if clicked and expected else pos)
             if clicked:
                 try:
                     frame=grab()
@@ -2164,6 +2212,11 @@ def await_retry(target,grab,halt,report,profile,threshold,read,enabled,expected=
             dialog=read()
             if expected and dialog and dialog[0]!=expected:
                 dialog=None
+            if expected and target.local()!=pos:
+                guard(target,halt)
+                wait_focus(target,halt,report,'Курсор сместился. F7 — продолжить проверку результата. End — стоп.')
+                previous=pos=None
+                continue
             guard(target,halt,pos)
             if (dialog and previous and previous[0]==dialog[0]
                     and (previous[1] is None or dialog[1] is None or math.dist(previous[1],dialog[1])<=3)):

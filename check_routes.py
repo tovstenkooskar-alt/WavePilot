@@ -67,10 +67,28 @@ def screenshots(folder):
     for n,kind in [('win-dialog30','win'),('padded17','loss')]:
         f=(folder/(n+'.bgra')).read_bytes()
         assert w.replay_dialog(f,(2560,1440))[0]==kind
+        # Before the first vote both button frames can be dim.
+        dim=bytearray(f)
+        for y in range(565,630):
+            for x in range(655,820):
+                i=4*(1280*y+x)
+                if dim[i+2]>155:dim[i+2]=130
+        result=w.replay_dialog(dim,(2560,1440),partial=True)
+        assert result[0]==kind and result[1] and abs(result[1][0]-1088)<6
         half=len(f)//2
         hidden=f[:half]+bytes(half)
         assert not w.replay_dialog(hidden,(2560,1440))
         assert w.replay_dialog(hidden,(2560,1440),partial=True)==(kind,None)
+        for offset in (-73,40):
+            moved=bytearray(f)
+            moved[480*5120:]=bytes(240*5120)
+            moved[(570+offset)*5120:(630+offset)*5120]=f[570*5120:630*5120]
+            key,button=w.replay_dialog(moved,(2560,1440),partial=True)
+            assert key==kind and button and abs(button[0]-1088)<6
+            for y in range(570+offset,630+offset):
+                k=4*(1280*y+470)
+                moved[k:k+600]=bytes(600)
+            assert w.replay_dialog(moved,(2560,1440),partial=True)==(kind,None)
         for scale in (.68,.8,.9,1,1.13):
             frame=bytearray(len(f))
             for y in range(720):

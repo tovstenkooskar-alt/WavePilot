@@ -1,6 +1,7 @@
 """WavePilot 2.0. Compile demonstrations into a shopping list and solve it on the live board."""
 from collections import namedtuple, Counter
 from math import hypot
+import placed
 import unitmemory
 import cardhud
 import battlehud
@@ -304,6 +305,19 @@ def changed(a,b):
                for x in range(20,300,5) for i in [4*(320*y+x)])>=94
 
 
+def ceiling(frame):
+    # A roof occludes a wide continuous band below the wave HUD.
+    # Ignore the dark corners of outdoor/night maps.
+    def covered(y):
+        return sum(max(frame[i:i+3])<24 for x in range(24,296,4)
+                   for i in [4*(320*y+x)])>=46
+    if sum(covered(y) for y in (32,36,40,44,48,52))<4:return False
+    # Distinguish an occluded scene from missing image data. Even a
+    # solid black ceiling leaves the health bar and wave text visible.
+    return sum(max(frame[i:i+3])>0 for y in range(10,48,3)
+               for x in range(100,220,4) for i in [4*(320*y+x)])>=30
+
+
 def survey(frame):
     road=lanes(frame)
     # Large dark/flat areas cost points even if a grey wall has strong edges.
@@ -336,7 +350,7 @@ def survey(frame):
                 colors.append(c)
             quality+=28*min(colors.count(0),colors.count(1))
             score+=quality*min(1,len(points)/52)
-    blocked=(clear<110 or (textured<12 and span<3))
+    blocked=(ceiling(frame) or clear<110 or (textured<12 and span<3))
     return score,blocked,road
 
 
@@ -470,11 +484,17 @@ class Match:
         self.upgrade_sent={}
         self.attempt={}
         self.rejected={}
+        self.full_until={}
+        self.counters={}
+        self.probe_due={}
+        self.limit_hit=False
+        self.skipped_full=False
         self.shift=None
         self.bound={}
         self.badge_scan=0
         self.badge_slots=[]
         self.exact=False
+        self.ring=None
         self.candidates=None
         self.buy_indices=[g.index for g in self.queue if g.kind=='buy']
         self.prices={}
@@ -679,23 +699,32 @@ class Match:
                 w.aim_at(self.target,middle,self.halt,90)
                 self.pos=middle
                 self.zoomed=True
-                for _ in range(3):
-                    w.adjust_view(self.target,self.halt,self.pos,wheel=-4)
+                if ceiling(frame):
+                    w.adjust_view(self.target,self.halt,self.pos,wheel=2)
+                    frame=self.frame(.16)
+                    if not self.board(frame):return False
+                for _ in range(2):
+                    w.adjust_view(self.target,self.halt,self.pos,wheel=-2)
                     after=self.frame(.17)
                     if not self.board(after):return False
+                    if ceiling(after):
+                        w.adjust_view(self.target,self.halt,self.pos,wheel=2)
+                        frame=self.frame(.16)
+                        if not self.board(frame):return False
+                        break
                     moved=changed(frame,after)
                     frame=after
                     self.report('log','Отдаление · '+('кадр изменился' if moved else 'изменение не подтверждено'))
                     if not moved:break
-                for _ in range(3):
+                for _ in range(2):
                     before=survey(frame)
-                    w.adjust_view(self.target,self.halt,self.pos,dy=88)
+                    w.adjust_view(self.target,self.halt,self.pos,dy=56)
                     after=self.frame(.15)
                     if not self.board(after):return False
                     if not changed(frame,after):break
                     later=survey(after)
                     if later[1] or (len(before[2])>=18 and later[0]<before[0]*.63):
-                        w.adjust_view(self.target,self.halt,self.pos,dy=-88)
+                        w.adjust_view(self.target,self.halt,self.pos,dy=-56)
                         frame=self.frame(.14)
                         break
                     frame=after
@@ -760,6 +789,9 @@ class Match:
         return True
 
     def sector(self,i,base):
+        if getattr(self,'ring',None):
+            import endless
+            return endless.sites(self)
         if self.shift is None:
             tracks=[self.steps[j].tracks for j in self.buy_indices]
             fit=m.tracking.shared_shift(tracks,base,lambda:w.guard(self.target,self.halt,self.pos))
@@ -840,9 +872,31 @@ class Match:
         if sum(m.green(old,3*(y*32+x)) for y in range(3,11) for x in range(13,20))>3:return False
         return sum(abs(u-3*unit)<=unit and v>=4*unit for u,v in green)>=unit
 
+    def manual_preview(self,f):
+        # Placed is also a hover counter. A real selection must produce
+        # a moving red or green ghost, away from the card and the HUD.
+        if not m.placement_label(f):return False
+        if self.pending:return True
+        from types import SimpleNamespace
+        for x,y in ((93,76),(225,76)):
+            self.aim(SimpleNamespace(pos=(round(x*self.target.size[0]/320),round(y*self.target.size[1]/180))))
+            other=self.frame(.17)
+            if not m.placement_label(other):return False
+            if self.preview(other,f,(x,y)):return True
+            a,b=p.response(f,(x,y)),p.response(other,(x,y))
+            if sum(b[k+2]>90 and b[k+2]>max(b[k],b[k+1])*1.6 and b[k+2]>a[k+2]+36
+                   for row in range(1,11) for col in range(12,21)
+                   for k in [3*(row*32+col)])>=4:return True
+            f=other
+        return False
+
     def blocked_site(self,q):
         now=w.clock()
         self.rejected={a:t for a,t in self.rejected.items() if t>now}
+        # Multiple separate red previews near the bottom can indicate a
+        # camera obstruction. Temporarily prefer higher candidates.
+        if q[1]>=108 and sum(y>=108 and t>now+2 for (x,y),t in self.rejected.items())>=3:
+            return True
         return any(distance(q,a)<8 for a in self.rejected)
 
     def reject_preview(self,q,base,f):
@@ -853,7 +907,59 @@ class Match:
                 for y in range(1,11) for x in range(12,21) for j in [3*(32*y+x)])
         self.rejected[q]=w.clock()+(12 if red>=3 else 2)
 
+    def capped(self,x):
+        return any(abs(x-u)<=5 and until>w.clock() for u,until in self.full_until.items())
+
+    def at_limit(self,card,hovered=False):
+        x=card.anchor[0]
+        if self.capped(x):return True
+        cap=getattr(self.grab,'__self__',None)
+        if not hasattr(cap,'region'):return False
+        if not hovered:
+            if self.probe_due.get(x,0)>w.clock():return False
+            self.aim(card)
+            self.frame(.18)
+        self.probe_due[x]=w.clock()+6
+        first=placed.read(cap)
+        if not first:
+            self.frame(.12)
+            first=placed.read(cap)
+        if not first:return False
+        self.frame(.11)
+        if placed.read(cap)!=first:return False
+        count,limit=first
+        self.report('log','Карточка %d · Placed %d/%d'%(x,count,limit))
+        self.counters[x]=first
+        if count<limit:return False
+        self.full_until[x]=float('inf')
+        self.report('status','Лимит %d/%d · проверяю другие карточки.'%(count,limit))
+        return True
+
+    def skip_full(self,i):
+        self.skipped_full=True
+        self.queue=[g for g in self.queue if g.index!=i and g.parent!=i]
+        self.rounds=0
+
+    def continue_deck(self):
+        # The demonstration has no more usable purchases. Keep the actual
+        # positions and upgrade receipts, then inspect the remaining deck.
+        import autonomous
+        cap=self.grab.__self__
+        game=autonomous.Game(self.target,cap,self.halt,self.report,self.delay,
+                             self.turn,self.unlimited,self.monitor)
+        game.steps=list(self.steps)
+        for key in ('units','unverified','layout','surveyed','level','full_until','counters',
+                    'preferred','pos','speed_done','prices','rejected','blocked_up'):
+            setattr(game,key,getattr(self,key))
+        game.route=mapmenu.route(self.profile)
+        game.reader=getattr(cap,'menu_reader',None)
+        game.history=[self.bound.get(i,self.steps[i-1]).anchor[0] for i in self.units]
+        self.report('log','План достиг лимита. Проверяю оставшиеся карточки и улучшения.')
+        try:game.run()
+        except autonomous.NewRound:raise mapmenu.Returned()
+
     def buy(self,i):
+        self.limit_hit=False
         card,a=self.steps[i-1:i+1]
         if i in self.bound:
             import autonomous
@@ -865,15 +971,34 @@ class Match:
         if not control:return False
         if self.pending is None:
             base=self.frame()
-            if m.placement_label(base) or p.side_panel(base,(253,128),after=True):
+            if p.side_panel(base,(253,128),after=True) or self.manual_preview(base):
                 return False
+            self.counters.pop(card.anchor[0],None)
             self.aim(card)
-            base=self.frame(.10)
+            base=self.frame(.22)
+            if self.at_limit(card,hovered=True):
+                self.limit_hit=True
+                return False
+            base=self.frame()
             if not ready_card(control,base) or not ready_card(control,self.frame(.06)):
                 return False
+            if ceiling(base) and not self.units and not self.unverified:
+                self.surveyed=False
+                self.zoomed=False
+                self.report('status','Обзор перекрыт сверху. Проверяю камеру перед покупкой.')
+                return False
+            if self.ring and not self.units and not self.unverified:
+                import endless
+                if not endless.verify(self,base):
+                    self.report('log','Выход сместился или дорога не видна. Повторяю обзор до покупки.')
+                    self.ring=None
+                    self.surveyed=False
+                    self.layout=None
+                    return False
+                self.report('log','Перед покупкой подтверждены ворота и дорога · %s'%(self.exit_gate,))
             self.candidates=self.sector(i,base)
             if not self.candidates:
-                self.layout=lanes(base)
+                if not self.ring:self.layout=lanes(base)
                 if not self.units and not self.unverified:
                     self.surveyed=False
                 self.report('status','Сектор занят. Повторно проверяю поле.')
@@ -883,12 +1008,18 @@ class Match:
             self.press(card)
             self.pending=i,base
             self.frame(.18)
+            # Some cards display Placed only after selection. Never use
+            # the previous slot's hover reading for this placement.
+            if card.anchor[0] not in self.counters and self.at_limit(card,hovered=True):
+                self.pending=None
+                self.limit_hit=True
+                return False
         _,base=self.pending
         if self.receipt is not None:
             return self.settle(i,base)
         candidates=self.candidates
         n=self.attempt.get(i,0)
-        if (n and n%12==0 and self.turn and not self.units and not self.unverified
+        if (not self.ring and n and n%12==0 and self.turn and not self.units and not self.unverified
                 and self.rezoom<2 and isinstance(getattr(self.grab,'__self__',None),w.Capture)):
             self.rezoom+=1
             self.rejected.clear()
@@ -921,7 +1052,7 @@ class Match:
             if not self.candidates and not self.unlimited:
                 raise w.Stalled('Дорога не распознана после изменения масштаба.')
             return False
-        if n and n%24==0:
+        if not self.ring and n and n%24==0:
             # Diversify after repeated blocked previews, using only road-adjacent sites.
             occupied=[*self.units.values(),*self.unverified.values()]
             more=[q for _,q in strongholds(self.layout or set(),occupied) if q not in candidates]
@@ -944,7 +1075,7 @@ class Match:
             if self.layout:
                 choice=next((j for offset in range(len(candidates))
                              for j in [(slot+offset)%len(candidates)]
-                             if in_range(candidates[j],self.layout) and not self.blocked_site(candidates[j])),None)
+                             if (self.ring or in_range(candidates[j],self.layout)) and not self.blocked_site(candidates[j])),None)
                 if choice is None:
                     self.attempt[i]=n+12
                     break
@@ -983,7 +1114,7 @@ class Match:
             # Do not spin over the same rejected neighborhood. Survey the
             # current field, keeping the pending card and receipt intact.
             fresh=self.frame(.35)
-            new=lanes(fresh)
+            new=None if self.ring else lanes(fresh)
             if new:
                 self.layout=new
                 self.candidates=self.sector(i,fresh)
@@ -1007,6 +1138,11 @@ class Match:
                 self.proof='списание' if paid else 'метка'
             if self.proof and (clear>=2 or (tick>=5 and not label and self.board(f) and confirmed>=3)):
                 self.units[i]=q
+                x=self.bound.get(i,self.steps[i-1]).anchor[0]
+                counter=self.counters.pop(x,None)
+                if counter and counter[0]+1==counter[1]:
+                    self.full_until[x]=float('inf')
+                    self.report('log','Карточка %d · Placed %d/%d после подтверждённой установки'%(x,counter[1],counter[1]))
                 self.pending=self.receipt=None
                 self.report('log','Установка %d подтверждена · %s'%(i+1,self.proof))
                 return True
@@ -1073,8 +1209,9 @@ class Match:
                 select=self.move(a,(x,y-dy))
                 self.aim(select)
                 f=self.frame(.08)
-                if not self.board(f) or m.placement_label(f):
+                if not self.board(f) or self.manual_preview(f):
                     return False
+                if self.pos!=select.pos:self.aim(select)
                 if p.side_panel(f,a.anchor,after=True):
                     break
                 self.press(select)
@@ -1142,13 +1279,13 @@ class Match:
         self.level[g.parent]=title
         return False
 
-    def extras(self,cash):
+    def extras(self,cash,all_full=False):
         """Spend surplus only after required placements, on units observed in this run."""
         if self.pending or cash is None or any(g.kind=='buy' for g in self.queue):
             return False
         costs=sorted(self.prices.values())
         threshold=costs[len(costs)//2] if costs else 1
-        if cash<threshold or w.clock()<self.next_extra:return False
+        if cash<(1 if all_full else threshold) or w.clock()<self.next_extra:return False
         ids=list(dict.fromkeys(self.preferred+list(self.units)+list(self.unverified)))
         ids=[i for i in ids if i in self.units or i in self.unverified]
         if not ids:return False
@@ -1187,7 +1324,8 @@ class Match:
             target=self.move(template,(x+dx,y-dy))
             self.aim(target)
             f=self.frame(.08)
-            if m.placement_label(f) or not self.board(f):return False
+            if not self.board(f) or self.manual_preview(f):return False
+            if self.pos!=target.pos:self.aim(target)
             if p.side_panel(f,key,after=True):return False
             self.press(target)
             f=self.frame(.28)
@@ -1206,6 +1344,10 @@ class Match:
         self.aim(action)
         if not p.same_upgrade_title(title,read(self.frame(.15))):return False
         amount=w.balance(self.grab)
+        for _ in range(2):
+            if amount is not None:break
+            if not p.same_upgrade_title(title,read(self.frame(.15))):return False
+            amount=w.balance(self.grab)
         if amount is None or amount<=0:return False
         # Only the green upgrade button; the adjacent target/sell buttons
         # are outside the allowed zone. Server refusal never advances a goal.
@@ -1247,7 +1389,7 @@ class Match:
 
     def run(self):
         self.controls=[p.fixed_control(self.steps[g.index-1],True) for g in self.queue if g.kind=='buy']
-        self.report('log','Автоплан 2.5 · установок %d, улучшений %d. Порядок покупок и секторы из записи.'%
+        self.report('log','Автоплан 2.6 · установок %d, улучшений %d. Порядок покупок и секторы из записи.'%
                     (len(self.controls),sum(g.kind=='upgrade' for g in self.queue)))
         started=False
         live=self.monitor is not None and isinstance(getattr(self.grab,'__self__',None),w.Capture)
@@ -1276,6 +1418,7 @@ class Match:
                 if live:
                     battlehud.change(self)
                 if not self.queue:
+                    if self.skipped_full:return self.continue_deck()
                     if not self.extras(w.balance(self.grab)):
                         self.halt.wait(.45)
                     continue
@@ -1292,6 +1435,11 @@ class Match:
                     self.price_check(next_goal.index)
                 cash=w.balance(self.grab)
                 g=self.choose(cash)
+                if live and not g and next_goal and next_goal.kind=='buy' and not self.pending:
+                    idx=next_goal.index
+                    if self.at_limit(self.bound.get(idx,self.steps[idx-1])):
+                        self.skip_full(idx)
+                        continue
                 if live and g and g.kind=='upgrade' and self.failures.get(g.parent,0)>=2 and not any(j.kind=='buy' for j in self.queue):
                     if self.extras(cash):continue
                     if not any(j.kind=='buy' for j in self.queue) and self.blocked_up.get(g.parent,0)>w.clock():
@@ -1320,6 +1468,9 @@ class Match:
                     ok=True
                 elif g.kind=='buy':
                     ok=self.buy(g.index)
+                    if self.limit_hit:
+                        self.skip_full(g.index)
+                        continue
                 else:
                     ok=self.upgrade(g)
                     self.failures[g.parent]=0 if ok else self.failures.get(g.parent,0)+1

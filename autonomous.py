@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import cardhud
 import battlehud
 import mapmenu
+import endless
 import director as d
 import pilot as p
 import placement as m
@@ -89,12 +90,16 @@ class Game(d.Match):
         super().__init__(SimpleNamespace(steps=[]),[],target,cap.grab,halt,report,.72,delay,turn,unlimited,monitor)
         self.capture=cap
         self.route=None
+        self.voted=None
+        self.board_since=None
+        self.ring=None
         self.cards={}
         self.history=[]
         self.skip={}
         self.current=None
         self.next_scan=0
         self.next_boost=0
+        self.balance_misses=0
         self.saving_since=None
         self.rejects=0
 
@@ -127,11 +132,12 @@ class Game(d.Match):
 
     def plan(self,x,f):
         occupied=[*self.units.values(),*self.unverified.values()]
-        ranked=d.strongholds(self.layout or set(),occupied)
+        ranked=([(1,q) for q in endless.sites(self)] if self.ring
+                else d.strongholds(self.layout or set(),occupied))
         if ranked:
             origin=ranked[0][1]
         else:
-            self.layout=d.lanes(f)
+            if not self.ring:self.layout=d.lanes(f)
             if not occupied:self.surveyed=False
             self.report('status','Не вижу подходящего места у дороги. Проверяю поле заново.')
             self.halt.wait(.45)
@@ -149,7 +155,15 @@ class Game(d.Match):
 
     def cycle(self):
         f=self.frame(.12)
-        if self.route and mapmenu.menu_hint(f) and mapmenu.inspect(self.reader.grab(),self.route):
+        if self.route==endless.MODE:
+            if endless.waiting(f):
+                self.board_since=None
+                if endless.menu(f):
+                    if self.surveyed:raise NewRound()
+                    endless.vote(self,f)
+                self.halt.wait(.3)
+                return
+        elif self.route and mapmenu.menu_hint(f) and mapmenu.inspect(self.reader.grab(),self.route):
             if self.surveyed:raise NewRound()
             self.report('status','Без записи · выбор %d.%d'%self.route)
             if mapmenu.navigate(self,self.reader,self.route):self.halt.wait(1.3)
@@ -172,6 +186,11 @@ class Game(d.Match):
                 self.current=None
                 self.rejects=0
                 self.next_boost=w.clock()+2
+            elif self.limit_hit:
+                self.current=None
+                self.saving_since=None
+                self.rejects=0
+                self.next_scan=0
             elif not self.pending:
                 self.rejects+=1
                 if self.rejects>=3:
@@ -195,22 +214,62 @@ class Game(d.Match):
                 return
             self.close()
             return
-        if m.placement_label(f):
-            self.report('status','Сними ручной выбор юнита перед запуском.')
-            self.halt.wait(.45)
+        if not self.steps and self.manual_preview(f):
+            self.report('status','Вижу активный силуэт. Ожидаю завершения ручной установки.')
+            self.halt.wait(.6)
+            return
+        if not self.surveyed:
+            if self.route==endless.MODE:
+                if self.board_since is None:self.board_since=w.clock()
+                if w.clock()-self.board_since < (.8 if self.voted else 2.5):
+                    self.report('status','Жду завершения голосования перед обзором.')
+                    self.halt.wait(.2)
+                    return
+                f=self.frame(.12)
+                if endless.waiting(f) or not self.board(f):return
+                if self.voted:
+                    try:endless.advance(self.voted)
+                    except OSError:self.report('log','Не удалось сохранить следующий голос.')
+                    self.voted=None
+                if not endless.scout(self,f):return
+            elif not self.scout(f):return
+            self.next_scan=0
             return
         cash=w.balance(self.grab)
         if cash is None:
-            self.report('status','Жду читаемый баланс и карточки. End — стоп.')
-            self.halt.wait(.45)
+            self.balance_misses+=1
+            self.report('status','Карточки найдены (%d). Перепроверяю сумму под полосой здоровья. End — стоп.'%len(self.cards))
+            if (self.balance_misses>=5 and self.turn and not self.units and not self.unverified
+                    and not self.pending and not self.receipt and isinstance(self.capture,w.Capture)):
+                self.balance_misses=0
+                self.aim(action((160,84),self.target.size))
+                fresh=self.frame(.12)
+                if self.board(fresh) and not endless.waiting(fresh) and not p.side_panel(fresh,(253,128),after=True):
+                    self.report('log','Сумма не читается. Меняю фон под балансом и заново проверяю дорогу.')
+                    self.surveyed=False
+                    self.ring=None
+                    self.layout=None
+                    self.rejected.clear()
+                    w.adjust_view(self.target,self.halt,self.pos,dx=64)
+            self.halt.wait(.35)
             return
-        if not self.surveyed:
-            if not self.scout(f):return
-            self.next_scan=0
-            return
+        self.balance_misses=0
         battlehud.change(self)
         now=w.clock()
-        slot=pick(self.cards,cash,self.history,{x for x,t in self.skip.items() if t>now})
+        full={x for x in self.cards if self.capped(x)}
+        available={x:c for x,c in self.cards.items() if x not in full}
+        if not available:
+            self.report('status','Все карточки достигли лимита · проверяю прокачку.')
+            if not self.extras(cash,all_full=True):self.halt.wait(.55)
+            return
+        slot=pick(available,cash,self.history,{x for x,t in self.skip.items() if t>now})
+        if slot is None and (full or self.units or self.unverified):
+            # Even a card more expensive than the current balance can be
+            # full. Hover without purchasing before deciding to save up.
+            for x in available:
+                if self.probe_due.get(x,0)<=now and hasattr(self.capture,'region'):
+                    if self.at_limit(action((x,161),self.target.size)):return
+                    break
         count=len(self.units)+len(self.unverified)
         if count>=3 and now>=self.next_boost and (count>=6 or cash>=max(self.cards.values())):
             self.next_boost=now+5
@@ -218,7 +277,7 @@ class Game(d.Match):
         # Give a more expensive unused slot a chance instead of buying
         # the cheapest unit every time the displayed balance ticks up.
         if count>=2 and slot is not None and slot in self.history:
-            new=[price for x,price in self.cards.items() if x not in self.history
+            new=[price for x,price in available.items() if x not in self.history
                  and price>cash and self.skip.get(x,0)<=now]
             if new:
                 if self.saving_since is None:self.saving_since=now
@@ -268,7 +327,7 @@ def play(target,cap,halt,report,delay,turn,unlimited,route=None,repeat_loss=Fals
             game.route,game.reader=route,reader
             due=0
             try:
-                report('log','Автономно · '+('%d.%d'%route if route else 'открытый уровень'))
+                report('log','Автономно · '+('бесконечный режим' if route==endless.MODE else '%d.%d'%route if route else 'открытый уровень'))
                 game.run()
             except NewRound:
                 report('log','Возврат в меню. Заново проверяю карту.')

@@ -202,6 +202,14 @@ def verify_scaled_balance():
                 assert (x,y,w,h)==((vw-width)//2,top,width,height)
                 return frame
         assert w.balance(Capture().grab)==1500
+        # Simulate the HUD over green scenery with the native font hue.
+        def scenery(image):
+            return image.replace(tint,bytes((53,213,13,0))).replace(dark,bytes((12,170,41,0)))
+        frame=scenery(frame)
+        assert night.money_responsive(frame,width,height) is None
+        assert w.balance(Capture().grab)==1500
+        frame=scenery(crop(width,height,missing=True))
+        assert night.hud_amount(frame,width,height) is None
     assert night.money_responsive(bytes((13,188,23,0))*208*56,208,56) is None
     legacy=b''.join(tint if mask(x+874-920,y+210-194) else dark
                     for y in range(55) for x in range(300))

@@ -17,6 +17,7 @@ from tkinter import ttk, messagebox
 import winpilot as w
 import pilot as p
 import placement
+import endless
 import practice as demo
 import night
 
@@ -292,7 +293,7 @@ class App:
         foot=panel(right,WHITE)
         foot.pack(side='bottom',fill='x',pady=(6,0))
         self.strict=tk.BooleanVar(value=False)
-        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.5',variable=self.smart,font=font(13),fg=INK,
+        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.6',variable=self.smart,font=font(13),fg=INK,
                        selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0,command=self.redraw)
         self.smart_box.pack(side='left')
         self.strict_box=tk.Checkbutton(foot,text='Строго',variable=self.strict,font=font(13),fg=INK,
@@ -407,6 +408,11 @@ class App:
                 self.choice_keys[row]=dict(mode='menu',game=game,night=night)
                 self.paths.append(None)
                 labels.append('Автопроход %d.%d   ·   без записи'%(game,night))
+        row=len(self.paths)
+        self.route_rows[row]=endless.MODE
+        self.choice_keys[row]=dict(mode=endless.MODE)
+        self.paths.append(None)
+        labels.append('Бесконечный режим   ·   Naughty ↔ Nice')
         self.last_choice=last_choice()
         groups={}
         for path in sorted(DATA.glob('run-*.json'),reverse=True):
@@ -470,7 +476,9 @@ class App:
         if self.autonomous:self.unlimited_box.config(state='normal')
         self.smart_box.config(state='disabled' if self.autonomous or self.night or legacy else 'normal')
         self.strict_box.config(state='disabled' if self.autonomous or self.night else 'normal')
-        if self.route:
+        if self.route==endless.MODE:
+            self.status('F7 на голосовании · следующий выбор '+endless.next_vote()+' · End — стоп.')
+        elif self.route:
             self.status('Автопроход %d.%d · F7 в меню Choose Game или на поле. End — стоп.'%self.route)
         elif self.autonomous:
             self.status('Открой уровень, дождись карточек и нажми F7. End — стоп.')
@@ -488,7 +496,7 @@ class App:
             if (count or plan) and not self.angles:
                 count=sum(g.kind=="buy" for g in plan) or count
                 if plan:
-                    summary='F7 · Автоплан 2.5 · установок %d, улучшений %d. End — стоп.' % (count,sum(g.kind=='upgrade' for g in plan))
+                    summary='F7 · Автоплан 2.6 · установок %d, улучшений %d. End — стоп.' % (count,sum(g.kind=='upgrade' for g in plan))
                 else:
                     summary='Совместимый режим. '+summary
             self.status(summary)
@@ -508,6 +516,11 @@ class App:
         c.delete('all')
         profile=self.profile
         steps=profile.steps if profile else None
+        if self.route==endless.MODE:
+            self.info.config(text='Бесконечный режим   ·   без записи')
+            c.create_text(15,10,anchor='nw',width=max(265,c.winfo_width()-26),
+                          font=font(14,True),fill=INK,text='F7 при появлении Naughty or Nice. Выбор чередуется по матчам. После голосования — поиск выхода, защита дороги и прокачка. End — стоп.')
+            return
         if self.route:
             self.info.config(text='Игра %d   ·   ночь %d   ·   без записи'%self.route)
             c.create_text(15,10,anchor='nw',width=max(265,c.winfo_width()-26),

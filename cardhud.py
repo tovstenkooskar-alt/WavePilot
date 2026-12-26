@@ -67,7 +67,8 @@ def read(capture,anchor):
     raw=capture.region(left,height-h,w,h)
     matches=[(abs(left+x-cx),size,pts) for x,size,pts in badges(raw,w,h)
              if abs(left+x-cx)<width*.031 and .025*width<=size<=.07*width]
-    if len(matches)==1:
-        _,size,pts=matches[0]
-        return decode(pts,size)
-    return None
+    # A row of digits can resemble a second, smaller outline. Ignore it
+    # only if it cannot be decoded; conflicting real amounts remain unknown.
+    amounts={decode(pts,size) for _,size,pts in matches}
+    amounts.discard(None)
+    if len(amounts)==1:return amounts.pop()

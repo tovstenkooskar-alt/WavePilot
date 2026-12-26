@@ -72,4 +72,25 @@ def run():
         except w.Stopped:pass
         else:raise AssertionError('End ignored')
         print('Profile-free OK: four cards, budget, 60 denials, one confirmed purchase, End')
+    t=Arena()
+    game=a.Game(t,t,t,lambda *a:None,80,True,True,None)
+    game.cards=dict(t.cards)
+    game.next_scan=500
+    calls=[]
+    def scout(f):
+        game.surveyed=True
+        return True
+    game.scout=scout
+    with substitute(w,clock=lambda:t.t,balance=lambda grab:None,stop_key=lambda:False,
+                    Capture=Arena,adjust_view=lambda *a,**kw:calls.append(kw)):
+        game.cycle()
+        assert game.surveyed
+        game.next_scan=500
+        for _ in range(5):game.cycle()
+        assert len(calls)==1 and not game.surveyed and not t.clicked
+        game.surveyed=True
+        game.units[1]=(100,76)
+        for _ in range(6):game.cycle()
+        assert len(calls)==1 and not t.clicked
+        print('OK: survey before balance, camera recovery only before deployment')
 if __name__=='__main__':run()

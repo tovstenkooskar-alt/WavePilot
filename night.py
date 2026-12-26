@@ -104,6 +104,35 @@ def money_responsive(cash,width,height):
             at=4*(y*width+x)
             if green(*cash[at:at+3]):
                 cols.setdefault(x,set()).add(y)
+    return _amount(cols,width,height)
+
+
+def hud_amount(cash,width,height):
+    """Retry using the hue of the outlined HUD ink, excluding green scenery."""
+    if len(cash)!=width*height*4 or not 32<=width<=320 or not 24<=height<=180:return
+    cols={}
+    for y in range(round(height*.28),round(height*.84)):
+        for x in range(width):
+            i=(y*width+x)*4
+            b,g,r=cash[i:i+3]
+            if g>110 and r*6<g and abs(4*b-g)<max(30,g*.25):
+                cols.setdefault(x,set()).add(y)
+    # Anchor the span on the dollar sign and its opposite edge. Keep
+    # every column between them, including the comma and faint digits.
+    values=set()
+    for left in sorted(cols):
+        if left>=width*.46:break
+        if left-1 in cols:continue
+        right=width-1-left
+        pad=max(2,round(height*.055))
+        line={x:ys for x,ys in cols.items() if left<=x<=right+pad}
+        if not line or abs(max(line)-right)>pad:continue
+        amount=_amount(line,width,height)
+        if amount is not None:values.add(amount)
+    if len(values)==1:return values.pop()
+
+
+def _amount(cols,width,height):
     if not cols:
         return None
     xs=sorted(cols)
