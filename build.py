@@ -49,7 +49,7 @@ def icon(size=64):
 
 
 (app/'wave.ico').write_bytes(icon())
-files=['WavePilot.pyw','pilot.py','winpilot.py','director.py','mapmenu.py','check_mapmenu.py','battlehud.py','check_battlehud.py','autonomous.py','check_autonomous.py','cardhud.py','check_strategy.py','check_director.py','placement.py','map_calibration.py','tracking.py','practice.py','night.py','hud.json','check.py','check_regressions.py','check_calibration.py','check_easy_record.py','check_later_reveal.py','README.txt']
+files=['WavePilot.pyw','pilot.py','winpilot.py','director.py','mapmenu.py','check_mapmenu.py','check_routes.py','unitmemory.py','check_memory.py','battlehud.py','check_battlehud.py','autonomous.py','check_autonomous.py','cardhud.py','check_strategy.py','check_director.py','placement.py','map_calibration.py','tracking.py','practice.py','night.py','hud.json','check.py','check_regressions.py','check_calibration.py','check_easy_record.py','check_later_reveal.py','README.txt']
 for name in files:
     shutil.copyfile(name,app/name)
 for name in ['LICENSE-tcl.txt','LICENSE-tk.txt','ThirdParty.txt']:

@@ -4,7 +4,7 @@ import json
 import math
 import time
 
-VERSION = '2.4.0'
+VERSION = '2.5.0'
 W, H = 320, 180
 LIMIT = 1500
 MAX_FILE_SIZE = 18_000_000
@@ -708,6 +708,10 @@ class Step:
             self.side=side_sample(d['side_panel'])
             self.side_after=side_sample(d['side_after']) if 'side_after' in d else None
             self.object_kind='menu'
+        self.portrait=unpack(d['portrait'],13*11*3) if 'portrait' in d else None
+        self.slot_x=d.get('slot_x',self.anchor[0])
+        if type(self.slot_x)!=int or abs(self.slot_x-self.anchor[0])>10:
+            raise ValueError('Неверная позиция карточки.')
         self.spend=d.get('spend')
         if self.spend is not None and (type(self.spend)!=int or not 1<=self.spend<=99999):
             raise ValueError('Неверная сумма в записи.')

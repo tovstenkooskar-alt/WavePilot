@@ -857,7 +857,7 @@ def test_result_cycle():
     def run(loss,win):
         return w.play_loop(game,lambda:'menu',timer,lambda *a:None,profile,.72,True,False,120,True,loss,win)
     with check_regressions.substitute(w,clock=lambda:timer.t,down=lambda k:False,
-            Capture=Reader,play=play,replay_dialog=lambda frame,size:frame), \
+            Capture=Reader,play=play,replay_dialog=lambda frame,size,**kw:frame), \
             check_regressions.substitute(w.placement,placements=lambda prof:{4:True}):
         results=iter(('loss','loss','win'))
         assert run(True,False)=='recording finished' and len(attempts)==3

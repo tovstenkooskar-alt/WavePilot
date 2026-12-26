@@ -8,7 +8,10 @@ class Returned(Exception):pass
 def route(profile):
     if not profile or len(profile.steps)<3:return None
     a,b,c=profile.steps[:3]
-    if not getattr(a.effect,'map_selector',False):return None
+    if not getattr(a.effect,'map_selector',False):
+        # Old recordings may lack a highlight on one of the two buttons.
+        # The live navigator still validates the menu twice before aiming.
+        if not all(s.button=='left' for s in (a,b,c)) or not 56<=b.anchor[1]<=101:return None
     x,y=a.anchor
     if not (54<=y<=76 and 139<=x<=177 and 209<=b.anchor[0]<=254 and
             220<=c.anchor[0]<=244 and 115<=c.anchor[1]<=131):return None

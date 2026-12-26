@@ -63,6 +63,10 @@ class Control:
         g=self.game
         price=cardhud.read(g.capture,self.card.anchor)
         valid=price==self.card.spend and g.board(f)
+        if valid and hasattr(self.card,'source_card'):
+            import unitmemory
+            x=self.card.anchor[0]
+            valid=unitmemory.identify(self.card.source_card,f,[x])==x
         return (1,'before') if valid else (0,'unknown')
     def state(self,f):
         g=self.game
@@ -243,17 +247,20 @@ def play(target,cap,halt,report,delay,turn,unlimited,route=None,repeat_loss=Fals
     if target.kind!='roblox':raise ValueError('Открой уровень в Roblox.')
     reader=w.Capture(target,1280,720)
     due=0
+    totals={"win":0,"loss":0}
     def monitor():
         nonlocal due
         if w.clock()<due:return
         due=w.clock()+.55
-        result=w.replay_dialog(reader.grab(),target.size)
+        result=w.read_result(reader,target.size)
         if result:
             halt.wait(.18)
             w.guard(target,halt)
-            again=w.replay_dialog(reader.grab(),target.size)
+            again=w.read_result(reader,target.size)
             if again and again[0]==result[0]:
-                raise Finished('Победа' if result[0]=='win' else 'Поражение')
+                name='Победа' if result[0]=='win' else 'Поражение'
+                report('status','Итог матча · '+name)
+                raise Finished(result[0])
     enabled={k for k,on in (('loss',repeat_loss),('win',repeat_win)) if on and route}
     try:
         while True:
@@ -266,9 +273,15 @@ def play(target,cap,halt,report,delay,turn,unlimited,route=None,repeat_loss=Fals
             except NewRound:
                 report('log','Возврат в меню. Заново проверяю карту.')
             except Finished as result:
-                if not enabled:return 'Итог матча · '+str(result)
+                outcome=str(result)
+                name='Победа' if outcome=='win' else 'Поражение'
+                totals[outcome]+=1
+                summary='%s · побед %d · поражений %d'%(name,totals['win'],totals['loss'])
+                report('log',summary)
+                if outcome not in enabled:return summary
+                report('status',summary+' · жду YES. End — стоп.')
                 finished=w.await_retry(target,cap.grab,halt,report,None,.72,
-                      lambda:w.replay_dialog(reader.grab(),target.size),enabled)
+                      lambda:w.read_result(reader,target.size),enabled,expected=outcome)
                 if finished:return finished
     finally:
         reader.close()

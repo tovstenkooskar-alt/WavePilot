@@ -168,7 +168,7 @@ def stress(path):
             def grab(self):return ('win',(10,10))
             def close(self):pass
         def finish(*args,**kwargs):kwargs['monitor']()
-        with substitute(w,Capture=Reader,play=finish,replay_dialog=lambda image,size:image):
+        with substitute(w,Capture=Reader,play=finish,replay_dialog=lambda image,size,**kw:image):
             assert w.play_loop(t,t.grab,t,lambda *a:None,q,.72,True,False,80,False,False).startswith('Победа')
         print('Stress OK: hover, focus loss, missing debit, late upgrade, End, no-repeat result')
 

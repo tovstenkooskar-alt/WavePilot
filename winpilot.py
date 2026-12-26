@@ -648,6 +648,9 @@ def record(target, grab, halt, report, name,finish=None):
                     steps.append(p.teach(t,'left' if k==1 else 'right',pos,target.size,frames,watch,hover))
                     steps[-1]['target_view']=p.pack(p.detail(prior,p.point(pos,target.size)))
                     if target.kind=='roblox' and k==1 and watch is None:
+                        if 70<=ax<=250 and 144<=ay<=176:
+                            import unitmemory
+                            unitmemory.remember(steps[-1],prior,ax)
                         side=p.side_panel(prior,p.point(pos,target.size))
                         if side:
                             steps[-1]['side_panel']=side
@@ -1994,8 +1997,8 @@ def missed_point(world,index,remaining,aimed,report):
     return set()
 
 
-def replay_dialog(frame,size,width=1280):
-    """Return the outcome and YES center only for a complete Play Again dialog."""
+def replay_dialog(frame,size,width=1280,*,partial=False):
+    """Only complete dialogs authorize YES. Partial mode can return (outcome, None)."""
     WIN=0x638dfcc6007e3f0c038c60ee0063638c638c60fe0063639ce1fc70fe00637f3fe09410c600420833e00060c600000033
     LOSS=0x61c3f3efc01f8f8c01c70670c018d9cc61c3f670c018d9cee3e1f7e0c018df9fe3e1e3c0c008cf33e1c00000c0000033
     AGAIN=0xf0003c0000332f3ef66079f78333263edfe065f30f6366309e6067831bf9e21cf26044e313f8060001c000039f
@@ -2028,6 +2031,38 @@ def replay_dialog(frame,size,width=1280):
         bits=sum(1<<j for j,n in enumerate(cells) if n>=.35*w*h/384)
         return (bits^expected).bit_count()<80
 
+    def banner():
+        # Locate a compact line of colored text independently of the buttons.
+        # Row sampling is cheap on ordinary frames. Match all 384 glyph cells
+        # at full resolution only for plausible centered lines.
+        matches=set()
+        for test,key,template in ((gold,'win',WIN),(red,'loss',LOSS)):
+            rows=[]
+            for y in range(height//40,height*2//5,2):
+                xs=[x for x in range(width//4,3*width//4,4) if test(4*(y*width+x))]
+                if len(xs)>=max(5,width//185):
+                    rows.append((y,xs))
+            while rows:
+                group=[rows.pop()]
+                while rows and group[-1][0]-rows[-1][0]<=4:
+                    group.append(rows.pop())
+                if len(group)<4:continue
+                t,b=group[-1][0]-2,group[0][0]+3
+                if b-t>height*.16:continue
+                for frac in (.24,.17,.12,.085):
+                    lo,hi=int(width*(.5-frac)),int(width*(.5+frac))
+                    xs=[x for _,line in group for x in line if lo<x<hi]
+                    if not xs:continue
+                    l,r=min(xs)-5,max(xs)+6
+                    aspect=(r-l)*size[0]*height/((b-t)*size[1]*width)
+                    if abs(l+r-width)>width*.075 or not 4<aspect<14:continue
+                    if label(test,(l,t,r,b),template):
+                        matches.add(key)
+                        break
+        return next(iter(matches)) if len(matches)==1 else None
+
+    found=None
+    checked=False
     # Detect a continuous red border first. The replay target is the green
     # rectangle to its left. Never derive a click from screen size alone.
     for y in range(height//2,height-10):
@@ -2042,7 +2077,7 @@ def replay_dialog(frame,size,width=1280):
             left=start
             start=None
             w=x-left
-            if w<60 or w>width*.26:
+            if w<max(38,width*.044) or w>width*.32:
                 continue
             unit=w/295
             # The monitoring capture stretches the client to 1280x720.
@@ -2052,15 +2087,22 @@ def replay_dialog(frame,size,width=1280):
                 return (left+round((a-708)*unit),y+round((b-1028)*vertical),
                         left+round((c-708)*unit),y+round((d-1028)*vertical))
             u,v,r,b=box(325,1028,620,1113)
-            if u<0 or b>=height or y<920*vertical:
+            if u<0 or b>=height or y<200*vertical:
                 continue
-            if sum(red(4*((b-2)*width+t)) for t in range(left,x))<.8*w:
+            if not any(sum(red(4*(row*width+t)) for t in range(left,x))>=.8*w
+                       for row in range(max(y+3,b-4),min(height,b+3))):
                 continue
             # The victory banner is higher relative to the buttons.
             win=label(gold,box(410,28,923,114),WIN)
             loss=label(red,box(410,111,923,197),LOSS)
-            if win==loss or not label(white,box(417,856,907,930),AGAIN):
-                continue
+            if not label(white,box(417,856,907,930),AGAIN):continue
+            if win and loss:continue
+            if not (win or loss):
+                if not checked:
+                    found,checked=banner(),True
+                if not found:continue
+                win=found=='win'
+
             # Hover can brighten or slightly enlarge the YES button.
             cx,cy=(u+r)//2,(v+b)//2
             def border(a):
@@ -2073,10 +2115,23 @@ def replay_dialog(frame,size,width=1280):
                 return ('win' if win else 'loss'),(round(cx*size[0]/width),round(cy*size[1]/height))
 
 
-def await_retry(target,grab,halt,report,profile,threshold,read,enabled):
+    if partial:
+        if not checked:found=banner()
+        if found:return found,None
+
+
+def read_result(reader,size):
+    try:
+        return replay_dialog(reader.grab(),size,partial=True)
+    except BlankScreen:
+        return None
+
+
+def await_retry(target,grab,halt,report,profile,threshold,read,enabled,expected=None):
     from types import SimpleNamespace
-    report('status','Жду результат матча. End — стоп.')
+    if not expected:report('status','Жду результат матча. End — стоп.')
     clicked=False
+    announced=None
     previous=None
     streak=0
     pos=None
@@ -2107,23 +2162,32 @@ def await_retry(target,grab,halt,report,profile,threshold,read,enabled):
             if pos is None:
                 pos=target.local()
             dialog=read()
+            if expected and dialog and dialog[0]!=expected:
+                dialog=None
             guard(target,halt,pos)
             if (dialog and previous and previous[0]==dialog[0]
-                    and math.dist(previous[1],dialog[1])<=3):
+                    and (previous[1] is None or dialog[1] is None or math.dist(previous[1],dialog[1])<=3)):
                 outcome,button=dialog
                 name='Победа' if outcome=='win' else 'Поражение'
-                report('log','Итог матча · '+name)
-                capture=getattr(grab,'__self__',None)
-                if outcome=='loss' and isinstance(capture,Capture):
-                    capture.formation=(getattr(capture,'formation',0)+1)%4
+                if announced!=outcome:
+                    announced=outcome
+                    report('log','Итог матча · '+name)
+                    capture=getattr(grab,'__self__',None)
+                    if outcome=='loss' and isinstance(capture,Capture):
+                        capture.formation=(getattr(capture,'formation',0)+1)%4
                 if outcome not in enabled:
                     return name+'. Повтор для этого результата выключен.'
+                if not button or not previous[1]:
+                    report('status',name+'. Жду подтверждения кнопки YES. End — стоп.')
+                    previous=dialog
+                    halt.wait(.25)
+                    continue
                 report('status',name+'. Проверяю кнопку YES. End — стоп.')
                 aim_at(target,button,halt,150)
                 pos=button
                 fresh=read()
                 guard(target,halt,pos)
-                if fresh and fresh[0]==outcome and math.dist(button,fresh[1])<=3:
+                if fresh and fresh[1] and fresh[0]==outcome and math.dist(button,fresh[1])<=3:
                     target.click(SimpleNamespace(pos=button,button='left',hold=.075),halt)
                     clicked=True
                     deadline=clock()+90
@@ -2152,23 +2216,29 @@ def await_retry(target,grab,halt,report,profile,threshold,read,enabled):
             streak=0
 
 
+def playback_plan(profile,grab):
+    import director,mapmenu
+    # Without a native HUD reader, preserve direct landmark replay for
+    # field-only recordings. It can verify clicks without reading prices.
+    if not hasattr(getattr(grab,'__self__',None),'region') and not mapmenu.route(profile):
+        return []
+    return director.compile_plan(profile)
+
+
 def play_loop(target,grab,halt,report,profile,threshold,smart,retry,delay_ms,auto_turn,repeat,repeat_win=False,unlimited=False):
     import mapmenu
     enabled={key for key,active in (('loss',repeat),('win',repeat_win)) if active}
     watch_plan=False
     if smart and target.kind=='roblox' and getattr(profile,'version',1)>=2:
         import director
-        watch_plan=bool(director.compile_plan(profile))
-    if (not enabled and not unlimited and not watch_plan) or target.kind!='roblox' or not placement.placements(profile):
+        watch_plan=bool(playback_plan(profile,grab))
+    if (not enabled and not unlimited and not watch_plan) or target.kind!='roblox' or not (watch_plan or placement.placements(profile)):
         return play(target,grab,halt,report,profile,threshold,smart,retry,delay_ms,
                     recover=True,auto_turn=auto_turn)
     reader=Capture(target,1280,720)
     capture=getattr(grab,'__self__',None)
     def read():
-        try:
-            return replay_dialog(reader.grab(),target.size)
-        except BlankScreen:
-            return None
+        return read_result(reader,target.size)
     def monitor():
         nonlocal due
         if clock()>=due:
@@ -2617,6 +2687,12 @@ def play_angles(target, grab, halt, report, profiles, threshold=.72, smart=False
 
 def play(target, grab, halt, report, profile, threshold=.72, smart=False, retry=False,delay_ms=120,
          recover=False, *, fixed_view=False,auto_turn=False,monitor=None,unlimited=False):
+    if (profile.target==target.kind=='roblox' and smart and not fixed_view
+            and profile.version>=2 and profile.size!=target.size):
+        import director,unitmemory
+        if playback_plan(profile,grab):
+            profile=unitmemory.rescale(profile,target.size)
+            report('log','Автоплан · пересчёт записи под окно %d × %d'%target.size)
     if (profile.target,profile.size)!=(target.kind,target.size):
         raise RuntimeError('Нужно то же приложение и размер поля %d × %d.' % profile.size)
     capture=getattr(grab,'__self__',None)
@@ -2642,7 +2718,7 @@ def play(target, grab, halt, report, profile, threshold=.72, smart=False, retry=
             s.scene_min=p.ANGLE_SCENE_MIN
     if smart and not fixed_view and target.kind=='roblox' and profile.version>=2:
         import director
-        plan=director.compile_plan(profile)
+        plan=playback_plan(profile,grab)
         if plan:
             return director.Match(profile,plan,target,grab,halt,report,threshold,delay_ms,
                                   auto_turn,unlimited,monitor).run()

@@ -292,7 +292,7 @@ class App:
         foot=panel(right,WHITE)
         foot.pack(side='bottom',fill='x',pady=(6,0))
         self.strict=tk.BooleanVar(value=False)
-        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.4',variable=self.smart,font=font(13),fg=INK,
+        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.5',variable=self.smart,font=font(13),fg=INK,
                        selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0,command=self.redraw)
         self.smart_box.pack(side='left')
         self.strict_box=tk.Checkbutton(foot,text='Строго',variable=self.strict,font=font(13),fg=INK,
@@ -461,8 +461,10 @@ class App:
         self.smart.set(not legacy)
         self.turn_box.config(state='normal' if self.autonomous or self.profile and not self.angles and
                              not self.night and self.profile.target=='roblox'
-                             and self.profile.calibration is None else 'disabled')
-        can_repeat=self.route or self.profile and not self.angles and not self.night and w.placement.placements(self.profile)
+                             and (self.profile.calibration is None or self.profile.auto_calibration) else 'disabled')
+        import director
+        plan=director.compile_plan(self.profile) if self.profile and not self.angles and self.profile.target=='roblox' and not legacy else []
+        can_repeat=self.route or self.profile and not self.angles and not self.night and (plan or w.placement.placements(self.profile))
         for box in (self.win_box,self.loss_box,self.unlimited_box):
             box.config(state='normal' if can_repeat else 'disabled')
         if self.autonomous:self.unlimited_box.config(state='normal')
@@ -483,11 +485,10 @@ class App:
             summary='F7 — повтор с начала. Образцы результата есть для %d из %d действий.' % (self.profile.verified,len(self.profile.steps))
             if count:
                 summary+=' Автоподстройка масштаба и позиции для установок: %d.' % count
-            if count and not self.angles:
-                import director
-                plan=director.compile_plan(self.profile)
+            if (count or plan) and not self.angles:
+                count=sum(g.kind=="buy" for g in plan) or count
                 if plan:
-                    summary='F7 · Автоплан 2.4 · установок %d, улучшений %d. End — стоп.' % (count,sum(g.kind=='upgrade' for g in plan))
+                    summary='F7 · Автоплан 2.5 · установок %d, улучшений %d. End — стоп.' % (count,sum(g.kind=='upgrade' for g in plan))
                 else:
                     summary='Совместимый режим. '+summary
             self.status(summary)
