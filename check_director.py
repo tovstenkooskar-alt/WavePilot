@@ -172,6 +172,30 @@ def stress(path):
             assert w.play_loop(t,t.grab,t,lambda *a:None,q,.72,True,False,80,False,False).startswith('Победа')
         print('Stress OK: hover, focus loss, missing debit, late upgrade, End, no-repeat result')
 
+def rejections(path):
+    from check_regressions import substitute
+    class Refused(Game):
+        refused=0
+        def click(self,a,h):
+            if self.card is not None and a.anchor[1]<130 and self.refused<4:
+                self.refused+=1
+                return
+            super().click(a,h)
+    q=p.read(Path(path))
+    t=Refused(q)
+    with substitute(w,clock=lambda:t.now,balance=lambda grab:t.money,stop_key=lambda:False):
+        engine=d.Match(q,t.plan,t,t.grab,t,lambda *a:None,.72,80,False,True,None)
+        engine.run()
+        assert t.refused==4 and t.selected==t.buys
+        if t.up:
+            t.opened=False
+            engine.panel=None
+            before=t.level
+            with substitute(p,side_title=lambda panel:({(1,1),(2,2)},t.level)):
+                assert engine.extra_upgrade(t.buys[0])
+                assert t.level==before+1
+        print('Retry OK: four denied placements, all units placed once')
+
 def simulate(path):
     q=p.read(Path(path))
     t=Game(q)
@@ -215,6 +239,7 @@ if __name__=='__main__':
     for path in sys.argv[1:]:
         simulate(path)
         stress(path)
+        rejections(path)
     print('Director checks OK')
 
 

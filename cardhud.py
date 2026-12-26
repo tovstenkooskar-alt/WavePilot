@@ -29,11 +29,11 @@ def badges(raw,w,h):
             r=l
             while r+1 in line:r+=1
             size=r-l+1
-            if size<32 or size>w*.78 or any(abs((r+l)/2-u)<size*.25 for u in found):continue
+            if size<32 or size>w*.84 or any(abs((r+l)/2-u)<size*.25 for u in found):continue
             pad=max(3,round(size*.085))
-            pts={(x,j) for j in range(y+round(size*.08),min(h,y+round(size*.32)))
+            pts={(x,j) for j in range(y+round(size*.08),min(h,y+round(size*.295)))
                  for x in rows[j] if l+pad<=x<=r-pad}
-            if len(pts)<size:continue
+            if len(pts)<size*.48:continue
             a,b,t,u=night._glyph_box(pts)
             if t==y+round(size*.08) or u>=h-1 or not .07*size<=u-t+1<=.19*size:continue
             if abs(a+b-r-l)>.11*size:continue
@@ -45,7 +45,7 @@ def decode(pts,size):
     a,b,t,u=night._glyph_box(pts)
     width=b-a+1
     count=round(width/(size*.132))
-    if not 3<=count<=7:return
+    if not 2<=count<=7:return
     text=''
     for i in range(count):
         glyph={(x,y) for x,y in pts if i==int((x-a+.5)*count/width)}

@@ -5,8 +5,8 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Forms;
 [assembly: AssemblyTitle("WavePilot Setup")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyInformationalVersion("2.1.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
+[assembly: AssemblyInformationalVersion("2.4.0")]
 class Setup {
     static readonly string AppName="WavePilot "+typeof(Setup).Assembly.GetName().Version.ToString(3);
     static void Unpack(string folder, bool dry) {
@@ -14,7 +14,7 @@ class Setup {
         using (var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Payload"))
         using (var zip=new ZipArchive(stream,ZipArchiveMode.Read)) {
             foreach(string required in new[]{"WavePilot.exe","WavePilot.pyw","pilot.py","winpilot.py",
-                    "director.py","cardhud.py","placement.py","tracking.py","practice.py","night.py","hud.json","runtime/pythonw.exe","runtime/python315.zip"})
+                    "director.py","mapmenu.py","battlehud.py","autonomous.py","cardhud.py","placement.py","tracking.py","practice.py","night.py","hud.json","runtime/pythonw.exe","runtime/python315.zip"})
                 if(zip.GetEntry(required)==null)
                     throw new IOException("Неполная сборка. Отсутствует "+required);
             foreach(var item in zip.Entries) {

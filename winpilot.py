@@ -170,6 +170,12 @@ def check_stop(halt):
         raise Stopped()
 
 
+def keep_awake(on):
+    # Per-worker idle prevention only. No power plan or registry changes.
+    request=fn(K,'SetThreadExecutionState',D,D)
+    return bool(request(0x80000003 if on else 0x80000000))
+
+
 def mouse_event(flag,x=0,y=0):
     event=Input(0,Mouse(x,y,0,flag,0,0))
     if send(1,C.byref(event),C.sizeof(Input))!=1:
@@ -341,7 +347,12 @@ def read_side_title(capture,frame,key,*,after=False):
         tile=capture.region(left,y0,n,y1-y0)
         points.update((left-x0+x,y) for y in range(y1-y0) for x in range(n)
                       if min(tile[4*(y*n+x):4*(y*n+x)+3],default=0)>153)
-    return p.upgrade_title(points)
+    # A few pixels of the white frame may intrude into the title crop.
+    # Remove tall continuous border columns before splitting text rows.
+    height=y1-y0
+    cols={}
+    for x,y in points:cols[x]=cols.get(x,0)+1
+    return p.upgrade_title({(x,y) for x,y in points if cols[x]<.78*height})
 
 def read_upgrade(capture,expected):
     """Read the three adjacent button borders at native client resolution."""
@@ -1307,6 +1318,37 @@ def arrow(keycode,release):
         raise RuntimeError('Windows отклонила ввод стрелки камеры.')
 
 
+def adjust_view(target,halt,pos,dx=0,dy=0,wheel=0):
+    """Ordinary wheel and right-button camera controls with guaranteed release."""
+    guard(target,halt,pos)
+    if any(down(k) for k in (1,2,LEFT,RIGHT,0x10,0x11,0x12,0x5b,0x5c)):
+        raise RuntimeError('Отпусти кнопки мыши и модификаторы для обзора.')
+    if wheel:
+        for _ in range(min(5,abs(wheel))):
+            guard(target,halt,pos)
+            event=Input(0,Mouse(0,0,(-120 if wheel<0 else 120)&0xffffffff,0x0800,0,0))
+            if send(1,C.byref(event),C.sizeof(Input))!=1:
+                raise RuntimeError('Windows отклонила прокрутку.')
+            halt.wait(.04)
+        return
+    mouse_event(0x0008)
+    try:
+        halt.wait(.04)
+        for j in range(8):
+            guard(target,halt)
+            x,y=target.local()
+            if abs(x-pos[0])>abs(dx)*2+35 or abs(y-pos[1])>abs(dy)*2+35 or down(1):
+                raise RuntimeError('Курсор перемещён вручную. Обзор остановлен.')
+            mouse_event(1,round(dx/8),round(dy/8))
+            halt.wait(.012)
+    finally:
+        try:mouse_event(0x0010)
+        except RuntimeError:mouse_event(0x0010)
+    halt.wait(.07)
+    guard(target,halt)
+    aim_at(target,pos,halt,55)
+
+
 def turn_camera(target,halt,pos,drift):
     guard(target,halt,pos)
     if any(down(k) for k in (1,2,LEFT,RIGHT,0x10,0x11,0x12,0x5b,0x5c)):
@@ -2050,13 +2092,13 @@ def await_retry(target,grab,halt,report,profile,threshold,read,enabled):
                     streak=0
                     halt.wait(.18)
                     continue
-                first=profile.steps[0]
-                import director
-                menu=(first.eligible(frame,threshold) or director.tile(first,frame,'white') or map_selected(profile,frame,threshold) or first.can_hover(frame)
+                import director,mapmenu
+                first=profile.steps[0] if profile else None
+                menu=(not profile or mapmenu.menu_hint(frame) or first.eligible(frame,threshold) or director.tile(first,frame,'white') or map_selected(profile,frame,threshold) or first.can_hover(frame)
                       or first.can_probe(frame,threshold) or menu_reset(profile,frame,threshold))
                 streak=streak+1 if menu and not read() else 0
                 if streak>=3:
-                    report('log','Начальный экран подтверждён. Запускаю запись с шага 1.')
+                    report('log','Экран повтора закрыт. Проверяю меню нового матча.')
                     return None
                 if clock()>deadline:
                     raise RuntimeError('Повтор нажат один раз. Начало раунда не подтверждено.')
@@ -2111,6 +2153,7 @@ def await_retry(target,grab,halt,report,profile,threshold,read,enabled):
 
 
 def play_loop(target,grab,halt,report,profile,threshold,smart,retry,delay_ms,auto_turn,repeat,repeat_win=False,unlimited=False):
+    import mapmenu
     enabled={key for key,active in (('loss',repeat),('win',repeat_win)) if active}
     watch_plan=False
     if smart and target.kind=='roblox' and getattr(profile,'version',1)>=2:
@@ -2137,6 +2180,7 @@ def play_loop(target,grab,halt,report,profile,threshold,smart,retry,delay_ms,aut
             guard(target,halt)
             due=clock()
             if isinstance(capture,Capture):
+                capture.menu_reader=reader
                 capture.result_monitor=monitor
             try:
                 result=play(target,grab,halt,report,profile,threshold,smart,retry,delay_ms,
@@ -2144,11 +2188,15 @@ def play_loop(target,grab,halt,report,profile,threshold,smart,retry,delay_ms,aut
                 if not repeat_win:
                     return result
                 report('log',result)
+            except mapmenu.Returned:
+                report('log','Меню карты снова открыто. Сбрасываю состояние старого матча.')
+                continue
             except (Stalled,FinalMismatch) as err:
                 report('log',str(err))
             finally:
                 if isinstance(capture,Capture):
                     capture.result_monitor=None
+                    capture.menu_reader=None
             if not enabled and not watch_plan:
                 return 'Повтор выключен. Проход завершён.'
             finished=await_retry(target,grab,halt,report,profile,threshold,read,enabled)

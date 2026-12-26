@@ -2,6 +2,8 @@
 from collections import namedtuple
 from math import hypot
 import cardhud
+import battlehud
+import mapmenu
 import pilot as p
 import placement as m
 import winpilot as w
@@ -74,10 +76,12 @@ def lanes(field):
     # Look for elongated bands bounded by different ground on both sides.
     # Diagonals and two widths cover foreshortening toward the horizon.
     grey=set()
+    samples={}
     for y in range(32,137,3):
         for x in range(8,313,3):
             k=4*(320*y+x)
             b,g,r=field[k:k+3]
+            samples[x,y]=(b,g,r)
             if 29<=g<=152 and max(b,g,r)-min(b,g,r)<=17 and b>=r-4:
                 grey.add((x,y))
     def strip(x,y,u,v):
@@ -86,8 +90,95 @@ def lanes(field):
                 any(all((x-t*v,y+t*u) not in grey for t in (-r,r)) for r in (3,5)))
     bands={(x,y) for x,y in grey if 24<=x<=296 and 50<=y<=119 and
            any(strip(x,y,u,v) for u,v in ((3,0),(0,3),(3,3),(3,-3)))}
+    # A continuous colored strip between two similar, contrasting
+    # shoulders also counts. Exclude isolated objects and flat walls.
+    def difference(a,b):
+        return sum(abs(a[k]-b[k]) for k in (0,1,2))
+    def contrast(x,y,u,v,c):
+        for r in (3,5,7):
+            left=samples.get((x-v*r,y+u*r))
+            right=samples.get((x+v*r,y-u*r))
+            if not left or not right or difference(left,right)>58:continue
+            if min(difference(left,c),difference(right,c))<55:continue
+            if sum(difference(c,samples.get((x+t*u,y+t*v),left))<42
+                   for t in (-4,-3,-2,-1,1,2,3,4))>=6:
+                return True
+        return False
+    colored=set()
+    for (x,y),c in samples.items():
+        if 24<=x<=296 and 50<=y<=119 and 65<sum(c)<640:
+            if any(contrast(x,y,u,v,c) for u,v in ((3,0),(0,3),(3,3),(3,-3))):
+                colored.add((x,y))
+    # Keep narrow connected stretches and reject small isolated scenery.
+    # A long colored lane takes priority over unrelated neutral edges.
+    def stretches(points):
+        left=points.copy()
+        result=set()
+        while left:
+            group=[left.pop()]
+            for x,y in group:
+                for dx in (-6,-3,0,3,6):
+                    for dy in (-6,-3,0,3,6):
+                        q=x+dx,y+dy
+                        if q in left:
+                            left.remove(q)
+                            group.append(q)
+            if len(group)>=13:
+                xs,ys=zip(*group)
+                if max(xs)-min(xs)>=18 or max(ys)-min(ys)>=15:result.update(group)
+        return result
+    color_path=stretches(colored)
+    bands=color_path if len(color_path)>=45 else stretches(bands|colored)
     return {(x,y) for x,y in bands if sum((x+a,y+b) in bands for a in (-3,0,3)
             for b in (-3,0,3))>=4}
+
+
+def route_ends(road):
+    # Approximate the two ends of the longest connected strip by graph distance.
+    cells={(x//7,y//7) for x,y in road}
+    if not cells:return ()
+    def walk(start):
+        order=[start]
+        seen={start}
+        for x,y in order:
+            for i in (-1,0,1):
+                for j in (-1,0,1):
+                    q=x+i,y+j
+                    if q in cells and q not in seen:
+                        seen.add(q)
+                        order.append(q)
+        return order
+    left=cells.copy()
+    longest=[]
+    while left:
+        group=walk(min(left))
+        left.difference_update(group)
+        if len(group)>len(longest):longest=group
+    if len(longest)<8:return ()
+    u=longest[-1]
+    v=walk(u)[-1]
+    return tuple((7*x+3,7*y+3) for x,y in (u,v))
+
+
+def signs(frame):
+    # Look for separated blue/red entrance and exit markings, not HUD buttons.
+    marks=[{},{}]
+    for y in range(36,123,2):
+        for x in range(14,306,2):
+            k=(y*320+x)*4
+            b,g,r=frame[k:k+3]
+            if b>145 and b>r*1.6 and b>g*1.15:color=0
+            elif r>150 and r>max(b,g)*1.7:color=1
+            else:continue
+            key=x//16,y//12
+            marks[color][key]=marks[color].get(key,0)+1
+    return [[(16*x+8,12*y+6) for (x,y),n in side.items() if n>=5] for side in marks]
+
+
+def changed(a,b):
+    # Ignore the HUD, cursor, and small patches of animated units.
+    return sum(abs(sum(a[i:i+3])-sum(b[i:i+3]))>42 for y in range(44,131,5)
+               for x in range(20,300,5) for i in [4*(320*y+x)])>=94
 
 
 def survey(frame):
@@ -103,6 +194,14 @@ def survey(frame):
             if abs(v-sum(frame[k+24:k+27]))>17:textured+=1
     span=len({(x//30,y//18) for x,y in road})
     score=span*5+min(200,len(road))*.12+clear*.10+textured*.12
+    ends=route_ends(road)
+    if ends:
+        score+=min(28,distance(*ends)/6)
+        score+=sum(7 for x,y in ends if 32<x<288 and 55<y<115)
+        blue,red=signs(frame)
+        if any(distance(a,b)>65 and min(distance(a,u) for u in ends)<55 and
+               min(distance(b,u) for u in ends)<55 for a in blue for b in red):
+            score+=28
     blocked=(clear<110 or (textured<12 and span<3))
     return score,blocked,road
 
@@ -127,6 +226,12 @@ def strongholds(road,occupied):
             score=len(arcs)*2+sum(1 if r in fresh else .4 for r in close)
             result.append((score,q))
     return sorted(result,reverse=True)
+
+
+def in_range(q,road):
+    near=[r for r in road if distance(q,r)<=23]
+    return (len(near)>=7 and min(distance(q,r) for r in near)>=5
+            and len({(x//8,y//8) for x,y in near})>=3)
 
 
 def sites(origin,field,occupied,variant=0):
@@ -169,6 +274,7 @@ def silhouette(frame,base,key):
     old=p.response(base,key)
     rows=set()
     feet=body=red=0
+    compact=set()
     for y in range(12):
         for x in range(10,23):
             j=3*(y*32+x)
@@ -177,8 +283,11 @@ def silhouette(frame,base,key):
                 red+=1
             if g>=70 and max(b,r)<.39*g and g-old[j+1]>30:
                 rows.add(y)
+                if 14<=x<=18 and 4<=y<=10:compact.add((x,y))
                 body+=y<7
                 feet+=7<=y<=10 and 12<=x<=20
+    if red<3 and len(compact)>=10 and feet>=4 and len({y for x,y in compact})>=4 and any(y<7 for x,y in compact):
+        return True
     return red<18 and len(rows)>=5 and body>=6 and (feet>=2 or (body>=20 and max(rows)>=5 and red<5))
 
 
@@ -206,6 +315,16 @@ class Match:
         self.hud_prices=set()
         self.next_price={}
         self.surveyed=False
+        self.rezoom=0
+        self.speed_done=False
+        self.speed_due=0
+        self.zoomed=False
+        self.blocked_up={}
+        self.extra_cursor=0
+        self.failures={}
+        self.extra_count=0
+        self.next_extra=0
+        self.preferred=[g.parent for g in self.queue if g.kind=='upgrade']
         self.layout=None
         self.last_buy=None
         self.last_buy_at=0
@@ -239,6 +358,17 @@ class Match:
         self.target.click(a,self.halt)
 
     def start(self):
+        reader=getattr(getattr(self.grab,'__self__',None),'menu_reader',None)
+        choice=mapmenu.route(self.profile) if reader else None
+        if choice:
+            self.report('status','Проверяю игру %d и ночь %d'%choice)
+            while True:
+                frame=self.frame(.15)
+                if self.board(frame) and self.board(self.frame(.15)):return
+                if mapmenu.menu_hint(frame):
+                    if mapmenu.navigate(self,reader,choice):self.halt.wait(1.3)
+                    else:self.halt.wait(.35)
+                else:self.halt.wait(.25)
         for i,a in enumerate(self.steps[:3]):
             self.report('status','Автоплан · меню %d/3'%(i+1))
             sent=False
@@ -306,22 +436,66 @@ class Match:
         score,blocked,road=survey(frame)
         if self.turn:
             self.report('status','Обзор карты · сравниваю дорогу и препятствия')
+            native=isinstance(getattr(self.grab,'__self__',None),w.Capture)
+            if native and not self.zoomed:
+                self.pos=self.pos or self.target.local()
+                w.guard(self.target,self.halt,self.pos)
+                middle=(self.target.size[0]//2,round(self.target.size[1]*.43))
+                w.aim_at(self.target,middle,self.halt,90)
+                self.pos=middle
+                self.zoomed=True
+                for _ in range(3):
+                    w.adjust_view(self.target,self.halt,self.pos,wheel=-4)
+                    after=self.frame(.17)
+                    if not self.board(after):return False
+                    moved=changed(frame,after)
+                    frame=after
+                    self.report('log','Отдаление · '+('кадр изменился' if moved else 'изменение не подтверждено'))
+                    if not moved:break
+                for _ in range(3):
+                    before=survey(frame)
+                    w.adjust_view(self.target,self.halt,self.pos,dy=88)
+                    after=self.frame(.15)
+                    if not self.board(after):return False
+                    if not changed(frame,after):break
+                    later=survey(after)
+                    if later[1] or (len(before[2])>=18 and later[0]<before[0]*.63):
+                        w.adjust_view(self.target,self.halt,self.pos,dy=-88)
+                        frame=self.frame(.14)
+                        break
+                    frame=after
+                score,blocked,road=survey(frame)
+                self.report('log','Наклон сверху · точек дороги %d'%len(road))
             best=(score-200*blocked,0)
+            use_drag=False
+            def rotate(direction):
+                if use_drag:w.adjust_view(self.target,self.halt,self.pos,dx=direction*80)
+                else:w.turn_camera(self.target,self.halt,self.pos,direction*75)
             side=m.wall_side(frame) or 1
             current=0
             # Sweep both sides before buying. Never rotate with deployed units.
             for dest in (1,2,3,2,1,0,-1,-2,-3):
-                w.turn_camera(self.target,self.halt,self.pos,side*(dest-current)*75)
+                old=frame
+                rotate(side*(dest-current))
                 current=dest
                 frame=self.frame(.05)
                 if not self.board(frame):return False
+                if native and dest==1 and not use_drag and not changed(old,frame):
+                    self.report('log','Стрелки не изменили вид. Проверяю поворот правой кнопкой.')
+                    use_drag=True
+                    rotate(side)
+                    frame=self.frame(.14)
+                    if not self.board(frame):return False
+                    if not changed(old,frame):
+                        self.report('log','Кадр пока не изменился. Проверю соседние ракурсы.')
                 value,wall,line=survey(frame)
+                self.report('log','Ракурс %d · изменение %s · границы пути %s · оценка %.0f'%(side*dest,changed(old,frame),route_ends(line),value))
                 merit=value-200*wall-abs(dest)*1.5
                 if merit>best[0]+2:best=merit,dest
             # Probe farther when the entire initial arc was obstructed.
-            if best[0]<0 or (len(road)<10 and best[0]<64):
+            if current and (best[0]<0 or (len(road)<10 and best[0]<64)):
                 for _ in range(10):
-                    w.turn_camera(self.target,self.halt,self.pos,-side*75)
+                    rotate(-side)
                     current-=1
                     frame=self.frame(.05)
                     if not self.board(frame):return False
@@ -331,7 +505,7 @@ class Match:
                     if not wall and len(line)>=40:break
             while current!=best[1]:
                 step=1 if current<best[1] else -1
-                w.turn_camera(self.target,self.halt,self.pos,side*step*75)
+                rotate(side*step)
                 current+=step
                 frame=self.frame(.04)
                 if not self.board(frame):return False
@@ -340,7 +514,7 @@ class Match:
         if blocked:
             self.report('status','Поле закрыто или нет деталей. Жду обзор дороги. End — стоп.')
             if self.turn:
-                w.turn_camera(self.target,self.halt,self.pos,-side*75)
+                rotate(-side)
             self.halt.wait(.65)
             return False
         self.layout=road
@@ -359,6 +533,10 @@ class Match:
         origin=(a+dx,b+dy)
         occupied=[*self.units.values(),*self.unverified.values()]
         ranked=strongholds(self.layout or set(),occupied)
+        live=isinstance(getattr(self.grab,'__self__',None),w.Capture)
+        if live and not ranked:
+            self.report('status','У дороги нет подтверждённой позиции. Проверяю обзор заново.')
+            return []
         if ranked:
             high=ranked[0][0]
             options=[(value-.025*distance(pos,origin),pos) for value,pos in ranked if value>=high*.87]
@@ -377,16 +555,47 @@ class Match:
                     alternatives.append(q)
                     if len(alternatives)==5:break
             points=list(dict.fromkeys([origin]+nearby[:5]+alternatives+points))
-            points=[q for q in points if all(distance(q,r)>=4 for r in self.layout)]
+            points=[q for q in points if in_range(q,self.layout)]
+        if not points and live:return []
         if not points:
-            raise w.Stalled('Сектор установки за пределами поля или занят.')
+            points=[q for _,q in ranked] or sites((max(30,min(290,a)),max(48,min(118,b))),base,occupied,self.variant)
+            if not points:return []
         self.report('log','Сектор %d · центр %s · приоритет %s · цена %s'%(
             i+1,origin,points[0],self.prices.get(i,'неизвестна')))
         return points
 
+    def card_control(self,card):
+        return p.fixed_control(card,True)
+
+    def preview(self,f,base,q):
+        if silhouette(f,base,q):return True
+        capture=getattr(self.grab,'__self__',None)
+        if not hasattr(capture,'region') or not hasattr(capture,'target'):return False
+        # A zoomed-out figure may occupy only two thumbnail pixels. Check
+        # the original capture near the cursor and require a vertical shape.
+        width,height=self.target.size
+        x,y=self.pos
+        unit=max(2,min(12,height//180))
+        left,top=x-3*unit,y-6*unit
+        if left<0 or top<0 or x+3*unit>width or y+unit>height:return False
+        raw=capture.region(left,top,6*unit,7*unit)
+        green=set()
+        red=0
+        for row in range(7*unit):
+            for col in range(6*unit):
+                k=4*(row*6*unit+col)
+                b,g,r=raw[k:k+3]
+                if r>105 and max(g,b)<.35*r:red+=1
+                if g>80 and max(r,b)<.36*g:green.add((col,row))
+        if red>=unit*unit or len(green)<unit*unit:return False
+        if len({v for u,v in green})<unit*2:return False
+        old=p.response(base,q)
+        if sum(m.green(old,3*(y*32+x)) for y in range(3,11) for x in range(13,20))>3:return False
+        return sum(abs(u-3*unit)<=unit and v>=4*unit for u,v in green)>=unit
+
     def buy(self,i):
         card,a=self.steps[i-1:i+1]
-        control=p.fixed_control(card,True)
+        control=self.card_control(card)
         if self.pending is None:
             base=self.frame()
             if m.placement_label(base) or p.side_panel(base,(253,128),after=True):
@@ -396,6 +605,12 @@ class Match:
             if not ready_card(control,base) or not ready_card(control,self.frame(.06)):
                 return False
             self.candidates=self.sector(i,base)
+            if not self.candidates:
+                self.layout=lanes(base)
+                if not self.units and not self.unverified:
+                    self.surveyed=False
+                self.report('status','Сектор занят. Повторно проверяю поле.')
+                return False
             if not ready_card(control,self.frame(.04)):
                 return False
             self.press(card)
@@ -406,8 +621,58 @@ class Match:
             return self.settle(i,base)
         candidates=self.candidates
         n=self.attempt.get(i,0)
+        if (n and n%12==0 and self.turn and not self.units and not self.unverified
+                and self.rezoom<2 and isinstance(getattr(self.grab,'__self__',None),w.Capture)):
+            self.rezoom+=1
+            w.adjust_view(self.target,self.halt,self.pos,wheel=2)
+            fresh=self.frame(.2)
+            self.report('log','Не вижу силуэт · приближаю камеру и проверяю дорогу заново.')
+            self.layout=lanes(fresh)
+            self.shift=None
+            self.candidates=self.sector(i,fresh)
+            if not self.candidates:
+                # The old coordinates no longer belong to this camera.
+                self.report('log','После приближения дорога потеряна. Возвращаю масштаб.')
+                w.adjust_view(self.target,self.halt,self.pos,wheel=-2)
+                fresh=self.frame(.24)
+                self.layout=lanes(fresh)
+                self.candidates=self.sector(i,fresh)
+                self.rezoom=2
+            self.pending=i,fresh
+            self.attempt[i]=0
+            return False
+        if not candidates:
+            fresh=self.frame(.35)
+            self.layout=lanes(fresh)
+            self.candidates=self.sector(i,fresh)
+            self.pending=i,fresh
+            if self.turn and not self.candidates and not self.units and not self.unverified and isinstance(getattr(self.grab,'__self__',None),w.Capture):
+                w.turn_camera(self.target,self.halt,self.pos,55)
+            if not self.candidates and not self.unlimited:
+                raise w.Stalled('Дорога не распознана после изменения масштаба.')
+            return False
+        if n and n%24==0:
+            # Diversify after repeated blocked previews, using only road-adjacent sites.
+            occupied=[*self.units.values(),*self.unverified.values()]
+            more=[q for _,q in strongholds(self.layout or set(),occupied) if q not in candidates]
+            if not more:
+                ox,oy=candidates[0]
+                more=[(x,y) for x in range(max(20,ox-42),min(301,ox+43),6)
+                      for y in range(max(45,oy-31),min(125,oy+32),5)
+                      if (x,y) not in candidates and not (143<x<178 and y>=82)
+                      and all(distance((x,y),u)>=13 for u in occupied)
+                      and (not self.layout or in_range((x,y),self.layout))]
+                more.sort(key=lambda q:distance(q,(ox,oy)))
+            if more:
+                candidates[:]=more+candidates
+                offset=n%len(candidates)
+                if offset:candidates[:]=candidates[-offset:]+candidates[:-offset]
+                self.report('log','Повтор установки %d · новых точек %d'%(i+1,len(more)))
         for k in range(n,n+12):
             q=candidates[k%len(candidates)]
+            if self.layout and not in_range(q,self.layout):
+                self.attempt[i]=k+1
+                continue
             spot=self.move(a,q)
             self.aim(spot)
             f=self.frame(.10)
@@ -416,16 +681,16 @@ class Match:
                 self.report('log','Установка %d · проверено точек %d · последняя %s'%(i+1,k+1,q))
             def active(img):
                 return m.placement_label(img) or control.state(img)=='after'
-            if k>n and not active(f) and not silhouette(f,base,q) and not active(self.frame(.08)):
+            if k>n and not active(f) and not self.preview(f,base,q) and not active(self.frame(.08)):
                 if not active(self.frame(.12)):
                     self.pending=None
                 return False
-            if not silhouette(f,base,q):
+            if not self.preview(f,base,q):
                 continue
             cash=w.balance(self.grab)
             marker=w.native_base(self.grab,spot.pos)
             f=self.frame(.07)
-            if not active(f) or not silhouette(f,base,q):
+            if not active(f) or not self.preview(f,base,q):
                 continue
             # Keep this across focus loss. Never send another purchase until
             # the previous click has been reconciled with the board.
@@ -443,7 +708,7 @@ class Match:
         for tick in range(18):
             f=self.frame(.12)
             label=m.placement_label(f)
-            preview=label or silhouette(f,base,q)
+            preview=label or (self.pos==pos and self.preview(f,base,q))
             active=active+1 if preview else 0
             clear=clear+1 if not preview and self.board(f) else 0
             now=w.balance(self.grab)
@@ -458,6 +723,23 @@ class Match:
                 self.report('log','Установка %d подтверждена · %s'%(i+1,self.proof))
                 return True
         if clear>=3:
+            if not self.proof:
+                # Check the site before repeating a missing debit. A visible
+                # unit panel vetoes the retry even if income hid the purchase.
+                for dy in (6,2,10):
+                    point=self.move(self.steps[i],(q[0],q[1]-dy))
+                    self.aim(point)
+                    f=self.frame(.09)
+                    if not self.board(f) or m.placement_label(f):return False
+                    if p.side_panel(f,(253,128),after=True):break
+                    self.press(point)
+                    if p.side_panel(self.frame(.24),(253,128),after=True):break
+                else:
+                    if now is not None and cash is not None and now>=cash and w.balance(self.grab)==now and self.board(self.frame(.1)):
+                        self.pending=self.receipt=None
+                        self.report('log','Установка %d · нет списания и панели, повторю в другом месте.'%(i+1))
+                        return False
+                if p.side_panel(self.frame(),(253,128),after=True):self.close()
             self.unverified[i]=q
             self.pending=self.receipt=None
             self.report('log','%d · покупка неясна. Место сохранено для проверки по панели.'%(i+1))
@@ -517,11 +799,19 @@ class Match:
             return False
         def read(img,after=False):
             panel=p.side_panel(img,a.anchor,after=after)
-            if not panel or not p.old_side_title_matches(a.side,panel):
-                return None
-            return a.side_reader(img,a.anchor,after=after) if a.side_reader else p.side_title(panel)
-        title=read(f)
+            if not panel:return None
+            native=a.side_reader(img,a.anchor,after=after) if a.side_reader else None
+            if p.old_side_title_matches(a.side,panel):
+                return native or p.side_title(panel)
+            # A different unit may occupy this card in a new loadout. Trust
+            # only our confirmed placement, selected by this match, with a
+            # readable native name and level rechecked before the green click.
+            if native and self.panel==g.parent and g.parent in self.units:
+                return native
+            return None
+        title=read(f) or read(self.frame(.16))
         if not title:
+            self.report('log','Название или уровень не совпали с записью.')
             self.close()
             return False
         if g.parent in self.unverified:
@@ -541,12 +831,17 @@ class Match:
         if prev and not p.same_upgrade_title(prev,title):
             self.close()
             return False
+        if not battlehud.allow_upgrade(self):
+            self.close()
+            return False
+        a=self.move(a,(253,127))
         self.aim(a)
         if not p.same_upgrade_title(title,read(self.frame(.12))):
             return False
         self.upgrade_sent[g.index]=title
         self.level[g.parent]=title
         self.press(a)
+        self.report('log','Нажал зелёное улучшение · установка %d · уровень %d'%(g.parent+1,title[1]))
         for _ in range(12):
             new=read(self.frame(.13),True)
             if p.same_upgrade_title(title,new,1) and p.same_upgrade_title(new,read(self.frame(.1),True)):
@@ -557,6 +852,89 @@ class Match:
         # The server may reject a purchase when the price exceeds the balance.
         # Retry only on the same level. Never blindly click through a title change.
         self.level[g.parent]=title
+        return False
+
+    def extras(self,cash):
+        """Spend surplus only after required placements, on units observed in this run."""
+        if self.pending or cash is None or any(g.kind=='buy' for g in self.queue):
+            return False
+        costs=sorted(self.prices.values())
+        threshold=costs[len(costs)//2] if costs else 1
+        if cash<threshold or w.clock()<self.next_extra:return False
+        ids=list(dict.fromkeys(self.preferred+list(self.units)+list(self.unverified)))
+        ids=[i for i in ids if i in self.units or i in self.unverified]
+        if not ids:return False
+        self.next_extra=w.clock()+2
+        for offset in range(len(ids)):
+            parent=ids[(self.extra_cursor+offset)%len(ids)]
+            if self.blocked_up.get(parent,0)>w.clock():continue
+            self.extra_cursor=(self.extra_cursor+offset+1)%len(ids)
+            self.blocked_up[parent]=w.clock()+12
+            self.report('log','Проверяю улучшение · установка %d · баланс %d'%(parent+1,cash))
+            if self.extra_upgrade(parent):
+                self.extra_count+=1
+                self.blocked_up[parent]=w.clock()+3
+                self.report('log','Подтверждена дополнительная прокачка · установка %d'%(parent+1))
+            else:
+                self.report('log','Установка %d недоступна для улучшения. Проверю следующую.'%(parent+1))
+            self.close()
+            return True
+        return False
+
+    def extra_upgrade(self,parent):
+        capture=getattr(self.grab,'__self__',None)
+        key=(253,127)
+        x,y=self.units.get(parent) or self.unverified[parent]
+        template=self.steps[parent]
+        def read(f,after=False):
+            panel=p.side_panel(f,key,after=after)
+            if not panel:return None
+            if hasattr(capture,'region'):
+                title=w.read_side_title(capture,f,key,after=after)
+                if title:return title
+            return p.side_title(panel)
+        if p.side_panel(self.frame(),key,after=True):
+            if not self.close():return False
+        for dx,dy in ((0,5),(0,9),(0,2),(-3,6),(3,6)):
+            target=self.move(template,(x+dx,y-dy))
+            self.aim(target)
+            f=self.frame(.08)
+            if m.placement_label(f) or not self.board(f):return False
+            if p.side_panel(f,key,after=True):return False
+            self.press(target)
+            f=self.frame(.28)
+            if p.side_panel(f,key,after=True):
+                self.panel=parent
+                break
+        else:return False
+        title=read(f) or read(self.frame(.16))
+        if not title:
+            self.report('log','Панель открыта, имя или уровень не распознаны. Клик отменён.')
+            return False
+        prior=self.level.get(parent)
+        if prior and not p.same_upgrade_name(title[0],prior[0]):return False
+        if not battlehud.allow_upgrade(self):return False
+        action=self.move(template,key)
+        self.aim(action)
+        if not p.same_upgrade_title(title,read(self.frame(.15))):return False
+        amount=w.balance(self.grab)
+        if amount is None or amount<=0:return False
+        # Only the green upgrade button; the adjacent target/sell buttons
+        # are outside the allowed zone. Server refusal never advances a goal.
+        if not p.same_upgrade_title(title,read(self.frame(.1))):return False
+        self.press(action)
+        self.report('log','Нажал зелёное улучшение · установка %d · уровень %d'%(parent+1,title[1]))
+        for _ in range(13):
+            new=read(self.frame(.14),True)
+            if p.same_upgrade_title(title,new,1) and p.same_upgrade_title(new,read(self.frame(.12),True)):
+                self.level[parent]=new
+                self.units[parent]=(x,y)
+                self.unverified.pop(parent,None)
+                g=next((g for g in self.queue if g.kind=='upgrade' and g.parent==parent),None)
+                if g:
+                    self.queue.remove(g)
+                    self.upgrade_sent.pop(g.index,None)
+                return True
         return False
 
     def choose(self,cash):
@@ -581,16 +959,21 @@ class Match:
 
     def run(self):
         self.controls=[p.fixed_control(self.steps[g.index-1],True) for g in self.queue if g.kind=='buy']
-        self.report('log','Автоплан 2.1 · установок %d, улучшений %d. Порядок покупок и секторы из записи.'%
+        self.report('log','Автоплан 2.4 · установок %d, улучшений %d. Порядок покупок и секторы из записи.'%
                     (len(self.controls),sum(g.kind=='upgrade' for g in self.queue)))
         started=False
-        while self.queue:
+        live=self.monitor is not None and isinstance(getattr(self.grab,'__self__',None),w.Capture)
+        while self.queue or live:
             try:
                 if not started:
                     self.start()
                     started=True
                 f=self.frame(.12)
-                if not self.board(f) and not self.pending:
+                if live and self.surveyed and mapmenu.menu_hint(f):
+                    reader=getattr(self.grab.__self__,'menu_reader',None)
+                    if reader and mapmenu.inspect(reader.grab(),mapmenu.route(self.profile)):
+                        raise mapmenu.Returned()
+                if not self.board(f) and not self.pending and not p.side_panel(f,(253,128),after=True):
                     if tile(self.steps[0],f,'white') and not self.units and not self.unverified:
                         started=False
                     self.report('status','Жду игровое поле и карточки')
@@ -599,13 +982,24 @@ class Match:
                 if not self.surveyed:
                     if not self.scout(f):continue
                     if len(self.layout)<10:
-                        self.report('log','Контур дороги не распознан. Ориентируюсь по записи.')
+                        self.report('log','Контур дороги не распознан. Нужен повторный обзор.')
                     f=self.frame(.06)
                     if not self.board(f):continue
+                if live:
+                    battlehud.change(self)
+                if not self.queue:
+                    if not self.extras(w.balance(self.grab)):
+                        self.halt.wait(.45)
+                    continue
                 if not self.pending and self.queue[0].kind=='buy':
                     self.price_check(self.queue[0].index)
                 cash=w.balance(self.grab)
                 g=self.choose(cash)
+                if live and g and g.kind=='upgrade' and self.failures.get(g.parent,0)>=2 and not any(j.kind=='buy' for j in self.queue):
+                    if self.extras(cash):continue
+                    if not any(j.kind=='buy' for j in self.queue) and self.blocked_up.get(g.parent,0)>w.clock():
+                        self.halt.wait(.35)
+                        continue
                 if not g:
                     if all(j.kind=='upgrade' and j.parent not in self.units and j.parent not in self.unverified for j in self.queue):
                         self.report('log','Нет подтверждённых целей оставшихся улучшений.')
@@ -622,7 +1016,7 @@ class Match:
                 if g.kind=='speed':
                     a=self.steps[g.index]
                     c=p.fixed_control(a,False)
-                    if c and c.state(f)=='before':
+                    if not live and c and c.state(f)=='before':
                         self.aim(a)
                         if c.state(self.frame(.12))=='before':
                             self.press(a)
@@ -631,6 +1025,10 @@ class Match:
                     ok=self.buy(g.index)
                 else:
                     ok=self.upgrade(g)
+                    self.failures[g.parent]=0 if ok else self.failures.get(g.parent,0)+1
+                    if not ok and self.failures[g.parent]==2:
+                        self.blocked_up[g.parent]=w.clock()+10
+                        self.report('log','Не подтверждена прокачка установки %d. Ищу доступные цели.'%(g.parent+1))
                 if ok:
                     if g.kind=='buy':
                         self.last_buy=g.index

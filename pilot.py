@@ -4,7 +4,7 @@ import json
 import math
 import time
 
-VERSION = '2.1.0'
+VERSION = '2.4.0'
 W, H = 320, 180
 LIMIT = 1500
 MAX_FILE_SIZE = 18_000_000
@@ -530,7 +530,8 @@ def upgrade_title(points):
             lines.append(groups)
     interpretations=[]
     for i,line in enumerate(lines):
-        for j in range(1,len(line)-3):
+        # A long name can put the entire "(LVL n)" on a separate line.
+        for j in range(0 if i==1 and len(lines)==2 else 1,len(line)-3):
             chars='(LVL'
             if not all(_read_glyph(line[j+k][1],c)==c for k,c in enumerate(chars)):
                 continue
@@ -538,7 +539,8 @@ def upgrade_title(points):
             if len(suffix)!=2 or _read_glyph(suffix[1][1],')')!=')':
                 continue
             level=_read_glyph(suffix[0][1],'123456789')
-            name=ink_box(set().union(*(raw for raw,norm in line[:j])))
+            identity=line[:j] if j else lines[i-1]
+            name=ink_box(set().union(*(raw for raw,norm in identity)))
             if level and len(name)>=17:
                 interpretations.append((name,int(level)))
     return interpretations[0] if len(interpretations)==1 else None

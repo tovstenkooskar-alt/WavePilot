@@ -1,0 +1,274 @@
+"""Single-match controller. No saved demonstration or map is required."""
+from types import SimpleNamespace
+import cardhud
+import battlehud
+import mapmenu
+import director as d
+import pilot as p
+import placement as m
+import winpilot as w
+
+def discover(capture,guard=lambda:None):
+    """Find the centers of the bottom price borders before reading the digits."""
+    width,height=capture.target.size
+    h=min(180,round(height*.123))
+    start=round(width*.1)
+    end=width-start
+    tiles=[]
+    for x in range(start,end,320):
+        guard()
+        tw=min(320,end-x)
+        tiles.append((tw,capture.region(x,height-h,tw,h)))
+    centers=[]
+    for y in range(h-2,0,-2):
+        line=b''.join(data[y*tw*4:(y+1)*tw*4] for tw,data in tiles)
+        green=[i for i in range(len(line)//4) if line[4*i+1]>105 and
+               line[4*i+1]>max(line[4*i],line[4*i+2])+60]
+        groups=[]
+        for x in green:
+            if not groups or x-groups[-1][-1]>max(2,width*.004):groups.append([])
+            groups[-1].append(x)
+        for group in groups:
+            span=group[-1]+1-group[0]
+            if not .026*width<=span<=.069*width or len(group)<.73*span:continue
+            u=round((start+(group[0]+group[-1])/2)*320/width)
+            if not any(abs(v-u)<6 for v in centers):centers.append(u)
+    cards={}
+    for x in sorted(centers):
+        guard()
+        price=cardhud.read(capture,(x,161))
+        if price and all(abs(x-u)>10 for u in cards):cards[x]=price
+    return cards
+
+def consensus(first,second):
+    return {a:price for a,price in first.items()
+            if any(abs(a-b)<=2 and price==v for b,v in second.items())}
+
+def action(q,size):
+    pos=tuple(round((v+.5)*n/t) for v,n,t in zip(q,size,(320,180)))
+    return SimpleNamespace(pos=pos,watch=pos,anchor=q,key=q,effect=None,button='left',
+                           hold=.068,tracks=None,spend=None)
+
+def pick(cards,cash,history,skip):
+    if cash is None:return None
+    available=[x for x,c in cards.items() if c<=cash and x not in skip]
+    if not available:return None
+    # Prefer strong affordable openings, then diversify across available slots.
+    return max(available,key=lambda x:(cards[x]/(1+history.count(x)),cards[x],-x))
+
+class Control:
+    def __init__(self,game,card):
+        self.game,self.card=game,card
+    def inspect(self,f):
+        g=self.game
+        price=cardhud.read(g.capture,self.card.anchor)
+        valid=price==self.card.spend and g.board(f)
+        return (1,'before') if valid else (0,'unknown')
+    def state(self,f):
+        g=self.game
+        if g.pending and g.pos:
+            q=p.point(g.pos,g.target.size)
+            if 35<q[1]<131 and g.preview(f,g.pending[1],q):return 'after'
+            # The selected slot and a red invalid preview also indicate
+            # that preview mode is still active, but cannot authorize a press.
+            if 35<q[1]<131:
+                patch=p.response(f,q)
+                if sum(patch[j+2]>110 and max(patch[j],patch[j+1])<.32*patch[j+2]
+                       for y in range(3,10) for x in range(13,20) for j in [3*(y*32+x)])>=6:
+                    return 'after'
+                if p.dist2(p.response(g.pending[1],self.card.anchor),p.response(f,self.card.anchor))>25**2:
+                    return 'after' 
+        return 'unknown'
+
+class Game(d.Match):
+    def __init__(self,target,cap,halt,report,delay,turn,unlimited,monitor):
+        super().__init__(SimpleNamespace(steps=[]),[],target,cap.grab,halt,report,.72,delay,turn,unlimited,monitor)
+        self.capture=cap
+        self.route=None
+        self.cards={}
+        self.history=[]
+        self.skip={}
+        self.current=None
+        self.next_scan=0
+        self.next_boost=0
+        self.saving_since=None
+        self.rejects=0
+
+    def card_control(self,card):return Control(self,card)
+
+    def board(self,f):
+        if not self.cards:return False
+        # The price row persists during aiming and changes with the camera only
+        # when the actual HUD disappears. Never use scenery alone as a card.
+        for x in self.cards:
+            count=0
+            for y in range(163,180):
+                for u in range(max(0,x-10),min(320,x+11)):
+                    i=4*(320*y+u)
+                    if m.green(f,i):
+                        count+=1
+                        if count>=5:return True
+        return False
+
+    def scan(self):
+        def guard():w.guard(self.target,self.halt,self.pos)
+        first=discover(self.capture,guard)
+        self.frame(.12)
+        second=discover(self.capture,guard)
+        found=consensus(first,second)
+        self.next_scan=w.clock()+8
+        if found!=self.cards:
+            self.report('log','Карточки HUD · '+', '.join('%d → $%d'%v for v in found.items()))
+        self.cards=found
+
+    def plan(self,x,f):
+        occupied=[*self.units.values(),*self.unverified.values()]
+        ranked=d.strongholds(self.layout or set(),occupied)
+        if ranked:
+            origin=ranked[0][1]
+        else:
+            self.layout=d.lanes(f)
+            if not occupied:self.surveyed=False
+            self.report('status','Не вижу подходящего места у дороги. Проверяю поле заново.')
+            self.halt.wait(.45)
+            if occupied and w.clock()>=self.next_boost:
+                self.next_boost=w.clock()+5
+                self.extras(w.balance(self.grab))
+            return
+        card=action((x,161),self.target.size)
+        card.spend=self.cards[x]
+        self.steps.extend((card,action(origin,self.target.size)))
+        self.current=len(self.steps)-1
+        self.prices[self.current]=card.spend
+        self.buy_indices.append(self.current)
+        self.report('status','Без записи · карточка $%d · ищу место'%card.spend)
+
+    def cycle(self):
+        f=self.frame(.12)
+        if self.route and mapmenu.menu_hint(f) and mapmenu.inspect(self.reader.grab(),self.route):
+            if self.surveyed:raise NewRound()
+            self.report('status','Без записи · выбор %d.%d'%self.route)
+            if mapmenu.navigate(self,self.reader,self.route):self.halt.wait(1.3)
+            else:self.halt.wait(.35)
+            return
+        if self.current is not None:
+            if not self.surveyed and not self.pending:
+                self.current=None
+                return
+            i=self.current
+            slot=self.steps[i-1].anchor[0]
+            if self.pending is None:
+                cash=w.balance(self.grab)
+                if cash is None or cash<self.prices[i]:
+                    self.current=None
+                    return
+            if self.buy(i):
+                self.history.append(slot)
+                self.saving_since=None
+                self.current=None
+                self.rejects=0
+                self.next_boost=w.clock()+2
+            elif not self.pending:
+                self.rejects+=1
+                if self.rejects>=3:
+                    self.skip[slot]=w.clock()+12
+                    self.current=None
+                    self.rejects=0
+                    self.next_scan=0
+                self.halt.wait(.3)
+            elif not self.unlimited and self.attempt.get(i,0)>=36 and not self.receipt:
+                raise RuntimeError('Не найдено место. Включите расстановку без тайм-аута.')
+            return
+        if not self.cards or w.clock()>=self.next_scan:self.scan()
+        if not self.cards or not self.board(f):
+            self.report('status','Жду нижние карточки с ценами. Открой уровень. End — стоп.')
+            self.halt.wait(.65)
+            return
+        if p.side_panel(f,(253,128),after=True):
+            if not self.steps:
+                self.report('status','Закрой панель юнита для старта. End — стоп.')
+                self.halt.wait(.45)
+                return
+            self.close()
+            return
+        if m.placement_label(f):
+            self.report('status','Сними ручной выбор юнита перед запуском.')
+            self.halt.wait(.45)
+            return
+        cash=w.balance(self.grab)
+        if cash is None:
+            self.report('status','Жду читаемый баланс и карточки. End — стоп.')
+            self.halt.wait(.45)
+            return
+        if not self.surveyed:
+            if not self.scout(f):return
+            self.next_scan=0
+            return
+        battlehud.change(self)
+        now=w.clock()
+        slot=pick(self.cards,cash,self.history,{x for x,t in self.skip.items() if t>now})
+        count=len(self.units)+len(self.unverified)
+        if count>=3 and now>=self.next_boost and (count>=6 or cash>=max(self.cards.values())):
+            self.next_boost=now+5
+            if self.extras(cash):return
+        # Give a more expensive unused slot a chance instead of buying
+        # the cheapest unit every time the displayed balance ticks up.
+        if count>=2 and slot is not None and slot in self.history:
+            new=[price for x,price in self.cards.items() if x not in self.history
+                 and price>cash and self.skip.get(x,0)<=now]
+            if new:
+                if self.saving_since is None:self.saving_since=now
+                if now-self.saving_since<min(30,8+count*4):
+                    self.report('status','Без записи · коплю на новую карточку $%d · баланс $%d'%(min(new),cash))
+                    self.halt.wait(.45)
+                    return
+        if slot is None:
+            self.report('status','Без записи · баланс $%d · жду доступную карточку'%cash)
+            self.halt.wait(.52)
+            return
+        self.plan(slot,f)
+
+    def run(self):
+        while True:
+            try:self.cycle()
+            except w.FocusLost:
+                w.wait_focus(self.target,self.halt,self.report)
+                self.pos=None
+                self.next_scan=0
+
+class Finished(Exception):pass
+class NewRound(Exception):pass
+
+def play(target,cap,halt,report,delay,turn,unlimited,route=None,repeat_loss=False,repeat_win=False):
+    if target.kind!='roblox':raise ValueError('Открой уровень в Roblox.')
+    reader=w.Capture(target,1280,720)
+    due=0
+    def monitor():
+        nonlocal due
+        if w.clock()<due:return
+        due=w.clock()+.55
+        result=w.replay_dialog(reader.grab(),target.size)
+        if result:
+            halt.wait(.18)
+            w.guard(target,halt)
+            again=w.replay_dialog(reader.grab(),target.size)
+            if again and again[0]==result[0]:
+                raise Finished('Победа' if result[0]=='win' else 'Поражение')
+    enabled={k for k,on in (('loss',repeat_loss),('win',repeat_win)) if on and route}
+    try:
+        while True:
+            game=Game(target,cap,halt,report,delay,turn,unlimited,monitor)
+            game.route,game.reader=route,reader
+            due=0
+            try:
+                report('log','Автономно · '+('%d.%d'%route if route else 'открытый уровень'))
+                game.run()
+            except NewRound:
+                report('log','Возврат в меню. Заново проверяю карту.')
+            except Finished as result:
+                if not enabled:return 'Итог матча · '+str(result)
+                finished=w.await_retry(target,cap.grab,halt,report,None,.72,
+                      lambda:w.replay_dialog(reader.grab(),target.size),enabled)
+                if finished:return finished
+    finally:
+        reader.close()

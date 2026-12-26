@@ -219,6 +219,8 @@ class App:
         self.angle_rows={}
         self.angles=()
         self.profile=None
+        self.autonomous=False
+        self.route=None
         self.night=False
         self.smart=tk.BooleanVar(value=True)
         self.retry=tk.BooleanVar(value=False)
@@ -290,7 +292,7 @@ class App:
         foot=panel(right,WHITE)
         foot.pack(side='bottom',fill='x',pady=(6,0))
         self.strict=tk.BooleanVar(value=False)
-        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.1',variable=self.smart,font=font(13),fg=INK,
+        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.4',variable=self.smart,font=font(13),fg=INK,
                        selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0,command=self.redraw)
         self.smart_box.pack(side='left')
         self.strict_box=tk.Checkbutton(foot,text='Строго',variable=self.strict,font=font(13),fg=INK,
@@ -299,7 +301,7 @@ class App:
         self.link=label(foot,'Папка записей ↗',13,BLUE,True,cursor='hand2')
         self.link.pack(side='right')
         self.link.bind('<Button-1>',lambda e:self.folder())
-        self.turn_box=tk.Checkbutton(right,text='Обзор и доворот камеры',variable=self.auto_turn,
+        self.turn_box=tk.Checkbutton(right,text='Обзор сверху и поворот камеры',variable=self.auto_turn,
                        font=font(13),fg=INK,activebackground=WHITE,bg=WHITE,bd=0)
         self.turn_box.pack(side='bottom',anchor='w')
         self.unlimited_box=tk.Checkbutton(right,text='Расстановка без тайм-аута',variable=self.unlimited,
@@ -392,11 +394,19 @@ class App:
             self.exercise=Exercise(self)
 
     def refresh(self,saved=None):
-        self.paths=[None,None]
-        labels=['Учебный проход   ·   встроенный','FNAF TD   ·   Ночь 1   ·   Легко   ·   1920 × 1080']
+        self.paths=[None,None,None]
+        labels=['Учебный проход   ·   встроенный','FNAF TD   ·   Ночь 1   ·   Легко   ·   1920 × 1080','Автономно — без записи   ·   открытый уровень']
         seen={}
         self.angle_rows={}
-        self.choice_keys={}
+        self.choice_keys={2:{'mode':'autonomous'}}
+        self.route_rows={}
+        for game in (1,2):
+            for night in range(1,7):
+                row=len(self.paths)
+                self.route_rows[row]=(game,night)
+                self.choice_keys[row]=dict(mode='menu',game=game,night=night)
+                self.paths.append(None)
+                labels.append('Автопроход %d.%d   ·   без записи'%(game,night))
         self.last_choice=last_choice()
         groups={}
         for path in sorted(DATA.glob('run-*.json'),reverse=True):
@@ -438,24 +448,31 @@ class App:
     def choose(self):
         idx=self.chooser.current()
         self.night=idx==1
+        self.route=self.route_rows.get(idx)
+        self.autonomous=idx==2 or bool(self.route)
         self.angles=self.angle_rows.get(idx,())
         try:
-            self.profile=self.angles[0] if self.angles else p.read(self.paths[idx]) if idx>1 else None
+            self.profile=self.angles[0] if self.angles else p.read(self.paths[idx]) if idx>2 and not self.route else None
         except Exception as err:
             self.status(str(err),True)
             self.chooser.current(0)
             self.profile=None
         legacy=self.profile and self.profile.version==1
         self.smart.set(not legacy)
-        self.turn_box.config(state='normal' if self.profile and not self.angles and
+        self.turn_box.config(state='normal' if self.autonomous or self.profile and not self.angles and
                              not self.night and self.profile.target=='roblox'
                              and self.profile.calibration is None else 'disabled')
-        can_repeat=self.profile and not self.angles and not self.night and w.placement.placements(self.profile)
+        can_repeat=self.route or self.profile and not self.angles and not self.night and w.placement.placements(self.profile)
         for box in (self.win_box,self.loss_box,self.unlimited_box):
             box.config(state='normal' if can_repeat else 'disabled')
-        self.smart_box.config(state='disabled' if self.night or legacy else 'normal')
-        self.strict_box.config(state='disabled' if self.night else 'normal')
-        if self.angles:
+        if self.autonomous:self.unlimited_box.config(state='normal')
+        self.smart_box.config(state='disabled' if self.autonomous or self.night or legacy else 'normal')
+        self.strict_box.config(state='disabled' if self.autonomous or self.night else 'normal')
+        if self.route:
+            self.status('Автопроход %d.%d · F7 в меню Choose Game или на поле. End — стоп.'%self.route)
+        elif self.autonomous:
+            self.status('Открой уровень, дождись карточек и нажми F7. End — стоп.')
+        elif self.angles:
             self.status('Запусти уровень и нажми F7 в начале, до первого действия.')
         elif self.night:
             self.status('После загрузки карты выставь тот же ракурс. При 600 на балансе нажми F7 в игре.')
@@ -470,7 +487,7 @@ class App:
                 import director
                 plan=director.compile_plan(self.profile)
                 if plan:
-                    summary='F7 · Автоплан 2.1 · установок %d, улучшений %d. End — стоп.' % (count,sum(g.kind=='upgrade' for g in plan))
+                    summary='F7 · Автоплан 2.4 · установок %d, улучшений %d. End — стоп.' % (count,sum(g.kind=='upgrade' for g in plan))
                 else:
                     summary='Совместимый режим. '+summary
             self.status(summary)
@@ -490,6 +507,16 @@ class App:
         c.delete('all')
         profile=self.profile
         steps=profile.steps if profile else None
+        if self.route:
+            self.info.config(text='Игра %d   ·   ночь %d   ·   без записи'%self.route)
+            c.create_text(15,10,anchor='nw',width=max(265,c.winfo_width()-26),
+                          font=font(14,True),fill=INK,text='F7 в меню Choose Game. Сложность остаётся выбранной в игре. Повторы после победы и поражения настраиваются отдельно.')
+            return
+        if self.autonomous:
+            self.info.config(text='Без записи   ·   выбор юнитов по балансу')
+            c.create_text(15,10,anchor='nw',width=max(265,c.winfo_width()-26),
+                          font=font(14,True),fill=INK,text='F7 в матче, когда видны цены. Программа выберет доступную карточку, расставит юнитов и проверит улучшения. End — стоп.')
+            return
         if self.angles:
             self.info.config(text='Знакомых ракурсов %d   ·   %d × %d' % (len(self.angles),*profile.size))
             c.create_text(15,12,anchor='nw',width=max(265,c.winfo_width()-26),
@@ -539,7 +566,7 @@ class App:
     def countdown(self,action):
         if self.busy:
             return
-        if action=='run' and not self.profile and not self.night:
+        if action=='run' and not self.profile and not self.night and not getattr(self,'autonomous',False):
             self.practice()
             self.busy=True
             self.halt.clear()
@@ -576,6 +603,10 @@ class App:
                 if target.kind!='practice':
                     raise ValueError('Учебное поле потеряло фокус. Автопроход отменён.')
                 action,profile='run',None
+            elif action=='run' and self.autonomous:
+                if target.kind!='roblox':raise ValueError('Открой уровень Roblox и нажми F7.')
+                action='autonomous'
+                profile=self.route
             elif action=='run' and self.night:
                 action='night'
             elif action=='run' and self.angles:
@@ -606,7 +637,11 @@ class App:
         def send(key,value):
             self.events.put((key,value))
         cap=None
+        awake=False
         try:
+            if action not in ('rec','practice'):
+                awake=w.keep_awake(True)
+                if not awake:send('log','Windows не приняла запрос на блокировку сна.')
             cap=w.Capture(target)
             if action=='rec':
                 doc=w.record(target,cap.grab,self.halt,send,name,self.finish)
@@ -614,6 +649,9 @@ class App:
                 send('saved',path)
             elif action=='angles':
                 send('result',w.play_angles(target,cap.grab,self.halt,send,profile,threshold,smart,retry,delay_ms))
+            elif action=='autonomous':
+                import autonomous
+                send('result',autonomous.play(target,cap,self.halt,send,delay_ms,auto_turn,unlimited,profile,repeat_loss,repeat_win))
             elif action=='night':
                 send('result',night.run(target,cap,self.halt,send,delay_ms,retry))
             else:
@@ -624,6 +662,7 @@ class App:
         except Exception as err:
             send('error',str(err))
         finally:
+            if awake:w.keep_awake(False)
             if cap:
                 cap.close()
             send('end',None)
@@ -684,7 +723,7 @@ class App:
             return
         if was_busy or self.busy or len(pressed)!=1:
             return
-        if w.F7 in pressed and not self.profile and not self.night and (
+        if w.F7 in pressed and not self.profile and not self.night and not getattr(self,'autonomous',False) and (
                 w.foreground()==w.ancestor(self.root.winfo_id(),2)):
             self.countdown('run')
         else:
