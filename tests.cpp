@@ -1,5 +1,6 @@
 #include "pilot.hpp"
 #include "stability.hpp"
+#include "geometry.hpp"
 #include <fstream>
 namespace wp {
 int selfTest(const std::filesystem::path& data){
@@ -52,6 +53,8 @@ int selfTest(const std::filesystem::path& data){
         auto overlay=ref.clone();
         overlay(Rect(1096,318,64,62)).setTo(cv::Scalar(2,240,2,255));
         if(!anchoredPreview(ring,altered,ref,overlay,overlay,cursor))return 126;
+        Geometry geometry;geometry.lock(ref,ring,2);
+        if(!geometry.usable(overlay,altered,5)||!geometry.usable(overlay,altered,34)||geometry.usable(overlay,altered,48))return 190;
         auto initial=ring.sites({},{},true);
         if(initial.empty())return 119;
         P first=initial.front();
@@ -60,6 +63,7 @@ int selfTest(const std::filesystem::path& data){
         Mat shifted=Mat::zeros(ref.size(),ref.type());
         ref(Rect(0,0,ref.cols-64,ref.rows)).copyTo(shifted(Rect(64,0,ref.cols-64,ref.rows)));
         auto moved=analyze(shifted,nullptr,true);
+        if(geometry.usable(shifted,moved,5))return 191;
         if(!moved.ring||dist(moved.junction,ring.junction+P(8,0))>3)return 121;
         auto changed=moved.sites({},{},true);
         if(changed.empty()||moved.flank(changed.front())==0)return 122;
@@ -70,6 +74,7 @@ int selfTest(const std::filesystem::path& data){
            anchoredPreview(ring,moved,ref,shifted,shifted,cursor))return 127;
         altered.gates.push_back({ring.gates.front().center,ring.junction,false,80});
         if(anchoredPreview(ring,altered,ref,overlay,overlay,cursor))return 128;
+        if(geometry.usable(overlay,altered,5))return 192;
         fprintf(stderr,"Endless: %d,%d and %d,%d, shifted junction %d,%d\n",
             first.x,first.y,next.front().x,next.front().y,moved.junction.x,moved.junction.y);
     }
@@ -133,6 +138,14 @@ int selfTest(const std::filesystem::path& data){
         for(int k=0;k<3;k++)for(int y=0;y<7;y++)for(int x=0;x<5;x++)
             if(glyph[k][y]&(16>>x))sample(Rect(1973+36*k+x*6,995+y*6,6,6)).setTo(cv::Scalar(0,255,0,255));
         if(!panel(sample).maximum)return 144;
+    }
+    if(std::filesystem::exists(data/"cases450/diag10.raw")){
+        for(int i=0;i<12;i++){
+            auto sample=frame("cases450/diag"+std::to_string(i));
+            auto view=analyze(sample,nullptr,true);
+            for(auto& gate:view.gates)if(gate.exit&&dist(gate.center,{66,68})<10)return 193;
+        }
+        fprintf(stderr,"12 diagnostic frames checked for false unit marker\n");
     }
     if(healthPercent(full)<96||healthPercent(blank)!=-1)return 139;
     auto deck=cards(full);

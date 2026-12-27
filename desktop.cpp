@@ -173,6 +173,10 @@ struct Native:IO{
         return WindowFromPoint(pt)==handle(w)&&SendMessageTimeoutW(handle(w),WM_NCHITTEST,0,
            MAKELPARAM(pt.x,pt.y),SMTO_ABORTIFHUNG,65,&hit)&&hit==HTCAPTION;
     }
+    bool closed(const Window& w)override{
+        DWORD pid=0;
+        return !GetWindowThreadProcessId(handle(w),&pid)||pid!=w.pid;
+    }
     void activate(const Window& w,bool titles)override{
         idle();
         auto h=handle(w);

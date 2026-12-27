@@ -77,7 +77,7 @@ int parseCash(const Mat& ink){
             if(last.x<=first.x||std::abs(last.br().x+first.x-ink.cols)>std::max(2,cvRound(ink.rows*.045)))continue;
             Mat line=ink.colRange(first.x,last.br().x);
             auto chars=runs(line);
-            for(int n:{2,3,4,6,7,8}){
+            for(int n:{2,3,4,6,7,8,10,11,12}){
                 if(n<int(chars.size())||line.cols<n*6)continue;
                 double pitch=double(line.cols)/n;
                 if(pitch<ink.rows*.19||pitch>ink.rows*.46)continue;
@@ -92,7 +92,7 @@ int parseCash(const Mat& ink){
                         int x=int(std::ceil(j*pitch-.5));
                         q=bounds(line.colRange(x,int(std::ceil((j+1)*pitch-.5))));q.x+=x;
                     }
-                    if(n>=6&&j==n-4){
+                    if((n-j)%4==0){
                         if(q.y<start.y+.43*h||q.height<.2*h||q.height>.72*h||q.width>.8*h||q.br().y<start.br().y-1){value=-1;break;}
                         continue;
                     }
@@ -109,11 +109,21 @@ int parseCash(const Mat& ink){
 }
 }
 int balance(const Mat& f){
-    Mat crop=f(viewport(f,.436,.167,.128,.066));
+    Mat crop=f(viewport(f,.421875,.167,.15625,.066));
     Mat ink=mask(crop,[](B c){return c[1]>108&&c[2]<c[1]*.23&&std::abs(c[0]-.25*c[1])<std::max(30.,.26*c[1]);});
     ink.rowRange(0,cvRound(ink.rows*.16)).setTo(0);
     int a=parseCash(ink);
-    return a>=0?a:parseCash(mask(crop,green));
+    if(a>=0)return a;
+    a=parseCash(mask(crop,green));
+    if(a>=0||crop.rows>50)return a;
+    // At small scales require agreement across two green thresholds.
+    auto sample=[&](int threshold){
+        return parseCash(mask(crop,[threshold](B c){
+            return c[1]>threshold&&c[1]>std::max(c[0],c[2])+50;
+        }));
+    };
+    int soft=sample(70);
+    return soft>=0&&soft==sample(85)?soft:-1;
 }
 vector<Card> cards(const Mat& f){
     auto region=viewport(f,.1,.877,.8,.123);
@@ -169,9 +179,28 @@ int upgradePrice(const Mat& ink,const vector<Rect>& gs){
     int result=0;
     for(size_t i=1;i<gs.size();i++){
         auto g=gs[i];
+        // Below 12 pixels, thinning to one column makes a blurred 4 look like a 1.
+        if(g.height<=11&&g.height>=7&&g.width>=5){
+            auto digit=ink(g);
+            int w=g.width,h=g.height;
+            auto fill=[&](int a,int b,int c,int d){
+                auto box=digit(Rect(a,b,c-a,d-b));
+                return double(cv::countNonZero(box))/box.total();
+            };
+            if(fill((w-1)/2,h/3,w-(w-1)/2,h-h/3)<.20&&
+               fill(0,h/3,2,h-h/3)>.55&&fill(w-2,h/3,w,h-h/3)>.55&&
+               fill(w/3,0,w-w/3,2)>.65&&fill(w/3,h-2,w-w/3,h)>.65){
+                result*=10;continue;
+            }
+            if(fill(0,h/3,w,2*h/3)>.85&&fill(0,h-2,w/3,h)<.2&&
+               fill(0,0,w/3,h/3)>.55&&fill(w-2,0,w,h/3)>=.25&&
+               fill(w/2,h-2,w,h)>.48){
+                result=10*result+4;continue;
+            }
+        }
         double scores[10];std::fill_n(scores,10,1.);
         for(auto pattern:prices){
-            if(pattern.digit==1&&g.width>=g.height*.79)continue;
+            if(pattern.digit==1&&(g.width>=g.height*.79||(pattern.width==1&&g.width>g.height*.45)))continue;
             unsigned bits=shape(ink(g),pattern.width,5)[0];
             double d=double(std::popcount(bits^pattern.bits))/std::max(1,std::popcount(bits|pattern.bits));
             scores[pattern.digit]=std::min(scores[pattern.digit],d);
@@ -259,15 +288,28 @@ Panel panel(const Mat& f){
     }
     p.maximum=maxLabel(f(viewport(f,244./320,121./180,18./320,12./180)));
     if(!bar(244,119,18,1)||!bar(244,135,18,1))return p;
-    auto ink=mask(f(viewport(f,244./320,121./180,18./320,12./180)),[](B c){return c[1]>114&&c[1]>2*std::max(c[0],c[2]);});
-    auto gs=runs(ink);
-    std::erase_if(gs,[&](Rect r){return r.height>ink.rows*.85&&(r.x<ink.cols*.09||r.br().x>ink.cols*.91);});
-    if(gs.size()<3||gs.size()>8)return p;
-    int h=0;for(size_t i=1;i<gs.size();i++)h=std::max(h,gs[i].height);
-    if(h<5||gs[0].height<1.09*h||gs[0].height>2*h||gs[1].x-gs[0].br().x+1<h*.38)return p;
-    if(h>ink.rows*.67)return p;
-    for(size_t i=1;i<gs.size();i++)if(gs[i].height<h*.72)return p;
-    p.maximum=false;p.offer=true;p.price=upgradePrice(ink,gs);
+    auto region=f(viewport(f,244./320,121./180,18./320,12./180));
+    // The price is smaller and dimmer than the button border. Recover antialiased strokes.
+    for(int pass=0;pass<3;++pass){
+        auto ink=mask(region,[pass](B c){
+            if(!pass)return c[1]>114&&c[1]>2*std::max(c[0],c[2]);
+            return c[1]>(pass==1?75:52)&&c[1]>std::max(c[0],c[2])+(pass==1?38:24);
+        });
+        // At some scales the top/bottom border connects all digit columns.
+        int trim=ink.rows/5;
+        ink.rowRange(0,trim).setTo(0);
+        ink.rowRange(ink.rows-trim,ink.rows).setTo(0);
+        auto gs=runs(ink);
+        std::erase_if(gs,[&](Rect r){return r.height>ink.rows*.85&&(r.x<ink.cols*.09||r.br().x>ink.cols*.91);});
+        if(gs.size()<3||gs.size()>8)continue;
+        int h=0;for(size_t i=1;i<gs.size();i++)h=std::max(h,gs[i].height);
+        if(h<5||gs[0].height<(pass?1.:1.09)*h||gs[0].height>2*h||gs[1].x-gs[0].br().x+1<h*.38)continue;
+        if(h>ink.rows*.67)continue;
+        if(std::any_of(gs.begin()+1,gs.end(),[&](Rect r){return r.height<h*.72;}))continue;
+        if(pass&&(p.maximum||gs[1].x-gs[0].br().x<h*.65))continue;
+        p.maximum=false;p.offer=true;p.price=upgradePrice(ink,gs);
+        if(p.price>0)break;
+    }
     return p;
 }
 int speed(const Mat& f){

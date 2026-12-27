@@ -40,6 +40,7 @@ struct App:QWidget{
     QPushButton* runButton=new QPushButton("Запустить    F7");
     QPushButton* haltButton=new QPushButton("Стоп    End");
     QPushButton* legacy=new QPushButton("Записи и обучение  ·  3.0");
+    QCheckBox* diagnostics=new QCheckBox("Кадры ошибок");
     QCheckBox* learn=new QCheckBox("Обучение на фрагментах");
     QPushButton* modelButton=new QPushButton("Модель ONNX…");
     QCheckBox* win=new QCheckBox("После победы");
@@ -98,7 +99,7 @@ struct App:QWidget{
         shortcutDown=chord;f7Down=f7;
     }
     App(bool verify):verify(verify){
-        setWindowTitle("WavePilot 4.3.0");
+        setWindowTitle("WavePilot 4.5.1");
         setWindowIcon(QIcon(local("compat/wave.ico")));
         setMinimumSize(866,575);resize(975,655);
         setStyleSheet(R"(
@@ -124,7 +125,7 @@ struct App:QWidget{
         auto layout=new QVBoxLayout(this);layout->setContentsMargins(23,18,23,20);layout->setSpacing(13);
         auto row=[&](){auto r=new QHBoxLayout;layout->addLayout(r);r->setSpacing(12);return r;};
         auto label=[](QString text,const char* key="muted"){auto l=new QLabel(text);l->setObjectName(key);return l;};
-        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("4.3.0","version"));
+        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("4.5.1","version"));
         top->addStretch();
         auto small=new QPushButton("Мини-HUD   Ctrl+Alt+W");
         top->addWidget(small);
@@ -136,7 +137,7 @@ struct App:QWidget{
         hud.setStyleSheet("QWidget{background:#101a29;color:#e3edf7;font:10pt 'Segoe UI';}QLabel#flag{color:#6ce4bd;font-weight:600;}");
         auto wrap=new QVBoxLayout(&hud);wrap->setContentsMargins(14,8,14,9);wrap->setSpacing(3);
         auto line=new QHBoxLayout;
-        line->addWidget(new QLabel("<b>WavePilot</b>   4.3.0"));line->addStretch();
+        line->addWidget(new QLabel("<b>WavePilot</b>   4.5.1"));line->addStretch();
         hudState->setObjectName("flag");line->addWidget(hudState);wrap->addLayout(line);
         hudText->setWordWrap(true);wrap->addWidget(hudText,1);
         auto keys=new QLabel("F7  пуск      End  стоп      Ctrl+Alt+W  окно");
@@ -165,6 +166,9 @@ struct App:QWidget{
         config->addWidget(delay);config->addStretch();
         learn->setChecked(settings.value("learnSites",true).toBool());
         learn->setToolTip("Сохранять до 1024 фрагментов 33 × 33 на этом ПК и обучать выбор мест. Снимите флажок для работы без сбора.");
+        diagnostics->setChecked(settings.value("diagnostics",false).toBool());
+        diagnostics->setToolTip("Локальные снимки игрового окна при ошибках, до 12 на окно. Могут содержать игровой чат. Не отправляются.");
+        config->addWidget(diagnostics);
         config->addWidget(learn);config->addWidget(modelButton);
         history->setReadOnly(true);history->setMaximumBlockCount(400);layout->addWidget(history,3);
         auto bottom=row();bottom->addWidget(state);bottom->addStretch();
@@ -224,7 +228,7 @@ struct App:QWidget{
     }
     void controls(bool on){
         running=on;hudState->setText(on?"Автопроход":"Остановлено");
-        for(QWidget* button:vector<QWidget*>{table,refresh,win,lose,camera,titles,timeout,delay,learn,runButton,legacy,modelButton})button->setEnabled(!on);
+        for(QWidget* button:vector<QWidget*>{table,refresh,win,lose,camera,titles,timeout,delay,diagnostics,learn,runButton,legacy,modelButton})button->setEnabled(!on);
         haltButton->setEnabled(on);state->setText(on?"Автопроход работает":"Остановлено");
     }
     void start(){
@@ -235,13 +239,14 @@ struct App:QWidget{
             settings.setValue("mode"+QString::number(i),name);
             if(table->item(i,0)->checkState()!=Qt::Checked)continue;
             Options o;
-            o.learn=learn->isChecked();o.infinite=name=="Endless";o.slot=i+1;o.delay=delay->value();o.turn=camera->isChecked();o.titles=titles->isChecked();
+            o.diagnostics=diagnostics->isChecked();o.learn=learn->isChecked();o.infinite=name=="Endless";o.slot=i+1;o.delay=delay->value();o.turn=camera->isChecked();o.titles=titles->isChecked();
             if(name.contains('.')){o.world=name.left(1).toInt();o.level=name.right(1).toInt();}
             o.win=win->isChecked();o.loss=lose->isChecked();o.unlimited=timeout->isChecked();
             jobs.push_back({windows[i],o});
         }
         if(jobs.empty()){message("Отметьте хотя бы одно окно");return;}
         for(auto c:{win,lose,camera,timeout,titles})settings.setValue(c->text(),c->isChecked());
+        settings.setValue("diagnostics",diagnostics->isChecked());
         settings.setValue("learnSites",learn->isChecked());settings.setValue("pause",delay->value());settings.sync();
         auto owner=uintptr_t(winId());
         if(mini){
@@ -262,6 +267,7 @@ struct App:QWidget{
         controls(true);stop=false;
         message(QString("Запущено окон · %1").arg(jobs.size()));
         if(jobs.size()>=5)message("Много окон · мышь общая, задержка между действиями растёт. Контролируйте время круга в журнале.");
+        if(diagnostics->isChecked())message("Кадры ошибок · "+home()+"/diagnostics");
         if(learn->isChecked())message("Автосбор включён · локальные фрагменты 33 × 33 · до 1024 примеров");
         if(worker.joinable())worker.join();
         auto data=home().toStdWString();
@@ -296,7 +302,7 @@ int main(int argc,char** argv){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     cv::setNumThreads(1);
     QApplication app(argc,argv);
-    app.setApplicationName("WavePilot");app.setApplicationVersion("4.3.0");
+    app.setApplicationName("WavePilot");app.setApplicationVersion("4.5.1");
     auto args=app.arguments();
     bool verify=args.contains("--verify")||args.contains("--test");
     App window(verify);

@@ -46,7 +46,12 @@ vector<Gate> findGates(const Mat& lamps,const Mat& dark,const Mat& door,const Ma
             if(lamps.at<uchar>(y,x))bright=std::max(bright,int(f.at<B>(y,x)[exit?2:0]));
         if(bright<(exit?216:157))continue;
         // A coloured sign alone is insufficient. Locate the dark opening and check the door leaf.
-        int rim=count(door,p,5);if(rim<12)continue;
+        int rim=count(door,p,5);
+        // Close lamps can cover the entire 11x11 patch. Sample the surrounding leaf.
+        int radius=std::max(b.w,b.h)/2+4;
+        bool large=exit&&std::max(b.w,b.h)>=8;
+        if(large)rim=std::max(rim,count(door,p,radius)*121/((2*radius+1)*(2*radius+1)-b.n));
+        if(rim<12)continue;
         int strong=0;
         for(int y=std::max(0,p.y-b.h/2-1);y<=std::min(H-1,p.y+b.h/2+1);y++)
             for(int x=std::max(0,p.x-b.w/2-1);x<=std::min(W-1,p.x+b.w/2+1);x++){
@@ -67,10 +72,18 @@ vector<Gate> findGates(const Mat& lamps,const Mat& dark,const Mat& door,const Ma
             P mid=(p+c.pos)*.5;
             if(dist(mid,hole)<=8&&count(dark,mid,4)>=39){hole=mid;pair=true;break;}
         }
+        if(exit&&!pair){
+            // A lamp is isolated on a door. Reject repeated stripes and cropped fragments.
+            if(p.x<9||p.x>W-9)continue;
+            // Small star fragments next to a dark unit have no deep doorway.
+            if(b.n<=6&&best<52)continue;
+            int adjacent=count(lamps,p,13)-b.n;
+            if(adjacent>std::max(10,b.n/2)&&rim<52)continue;
+        }
         if(!pair&&strong<std::max(2.,b.n*.3))continue;
         if(exit&&count(blue,hole,16)>=5)continue;
         if(!pair&&(rim<20||b.w>2*b.h||b.h>3*b.w))continue;
-        P lane=contact(hole,road,pair?46:33);
+        P lane=contact(hole,road,pair?46:large?40:33);
         if(!pair&&exit&&dist(lane,hole)<5&&rim<43)continue;
         if(!lane.x||dist(p,lane)>(pair?53:40)||(!pair&&count(road,lane,13)<75))continue;
         if(!pair&&best<43&&rim<32)continue;

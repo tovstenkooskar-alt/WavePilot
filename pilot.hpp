@@ -79,12 +79,13 @@ struct Window {
     bool operator==(const Window&)const=default;
 };
 vector<Window> enumerate();
-struct Options {int world=0,level=0,slot=1,delay=100; bool learn=false,infinite=false,turn=true,unlimited=true,win=true,loss=true,titles=true;};
+struct Options {int world=0,level=0,slot=1,delay=100; bool diagnostics=false,learn=false,infinite=false,turn=true,unlimited=true,win=true,loss=true,titles=true;};
 struct Job{Window window;Options opt;};
 struct Stopped{};
 struct Lost:std::runtime_error{using runtime_error::runtime_error;};
 struct IO{
     virtual ~IO()=default;
+    virtual bool closed(const Window&){return false;}
     virtual void activate(const Window&,bool)=0;
     virtual Mat grab(const Window&,bool background=false)=0;
     virtual void aim(P)=0;

@@ -5,13 +5,21 @@ namespace wp {
 struct MatchTrace{
     double start=0,last=0;
     int hp=-1,candidate=-1;
-    struct Point {int feature; double time; int hp;};
+    struct Point {
+        int feature; double time; int hp;
+        int earlyHp=-1,lateHp=-1;
+    };
     vector<Point> points;
     void observe(int value,double t){
         if(!start)start=t;
         if(value<1||value>100)return;
         if(candidate==value)hp=value;
         candidate=value;
+        if(hp==value)for(auto& pt:points){
+            double age=t-pt.time;
+            if(age>=10&&age<=35)pt.earlyHp=value;
+            if(age>=45&&age<=90)pt.lateHp=value;
+        }
     }
 };
 class Tutor{
