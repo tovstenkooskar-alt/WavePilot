@@ -5,20 +5,22 @@ import os
 import math
 import winpilot as w
 import pilot as p
+import routes
 from director import ceiling
 
 MODE='endless'
 STATE=Path(os.environ.get('LOCALAPPDATA',str(Path.home())))/'WavePilot'/'next-vote.txt'
 
-def next_vote():
-    try:return 'Nice' if STATE.read_text().strip()=='Nice' else 'Naughty'
+def next_vote(path=None):
+    try:return 'Nice' if (path or STATE).read_text().strip()=='Nice' else 'Naughty'
     except OSError:return 'Naughty'
 
-def advance(choice):
-    STATE.parent.mkdir(parents=True,exist_ok=True)
-    tmp=STATE.with_suffix('.tmp')
+def advance(choice,path=None):
+    path=path or STATE
+    path.parent.mkdir(parents=True,exist_ok=True)
+    tmp=path.with_suffix('.tmp')
     tmp.write_text('Nice' if choice=='Naughty' else 'Naughty')
-    tmp.replace(STATE)
+    tmp.replace(path)
 
 def panels(f):
     # The vote is centered, but its scale varies independently of the HUD.
@@ -68,7 +70,7 @@ def vote(game,first):
     if not centers:return False
     if game.voted:return True
     if not menu(game.frame(.14)):return True
-    choice=next_vote()
+    choice=next_vote(getattr(game,'vote_file',None))
     x=centers[int(choice=='Nice')]
     button=SimpleNamespace(pos=(round(game.target.size[0]*x/320),game.target.size[1]//2),
                            button='left',hold=.075)
@@ -100,7 +102,7 @@ def view_score(found):
     (x,y),(dx,dy),road=found
     # Reject a path that runs directly out of view. Count the visible
     # area along the approach, not the number of pixels in a close-up.
-    if y<28 and 60<x<260:return -1
+    if y<28 and 60<x<260 and not (dy>.88 and (x<96 or x>224) and junction(*found)):return -1
     if not (20<x+48*dx<300 and 30<y+48*dy<135):return -1
     from collections import Counter
     cells=Counter((u//10,v//10) for u,v in road
@@ -112,6 +114,19 @@ def view_score(found):
     return min(area,70)+min(22,margin)*.65
 
 
+def entrance_view(f):
+    # Saturated blue door lights and lettering clustered across the view.
+    # This is only a steering cue. It can never authorize a purchase.
+    bands=set()
+    for y in range(6,104,2):
+        for x in range(12,308,2):
+            k=4*(320*y+x)
+            b,g,r=f[k:k+3]
+            if b>148 and b>g*1.18 and r<65 and g>68:
+                bands.add((x//12,y//8))
+    return len(bands)>=6 and len({x//5 for x,y in bands})>=2
+
+
 def verify(game,frame):
     found,score=ranked_view(frame)
     if (score<(100 if getattr(game,"paired_gate",False) else 0) or math.dist(game.exit_gate,found[0])>6
@@ -119,8 +134,18 @@ def verify(game,frame):
         return False
     game.exit_gate,game.exit_direction,game.layout=found
     game.inner=inner_sites(*found,frame)
+    game.paths=gate_paths(found,frame)
     return True
 
+
+def gate_paths(found,frame):
+    gate,(dx,dy),road=found
+    portals,_=routes.markers(frame)
+    if not portals[0]:return
+    start=round(gate[0]+dx*18),round(gate[1]+dy*18)
+    trace={q for q in road if q[0]%3==2 and q[1]%3==2}
+    graph=routes.Road(trace,(portals[0],[(start,gate)]))
+    if graph.paths:return graph
 
 def locate_exit(f):
     result=detect_exit(f)
@@ -141,6 +166,8 @@ def ranked_view(f):
         for q in useful:
             if all(math.dist(q,z)>=9 for z in spaces):spaces.append(q)
         score=score*.45+min(len(choices),80)*.1+min(len(spaces),6)*8
+        if fork and found[1][1]>.86 and found[0][1]<55 and spaces:
+            score=min(98,score+15)
     # A wider road alone must never displace a confirmed pair of lamps.
     return found,score+100 if paired and score>=0 else score
 
@@ -216,9 +243,37 @@ def detect_exit(f):
                     if sum((round(u-t*dx),round(v-t*dy)) in dark for t in range(6))<4:continue
                     quality=depth+sum(min(h,8) for h in hits)*2-abs(offset)*.35
                     paired.append((quality,(u,v),(dx,dy),set()))
-    if paired:
-        _,gate,direction,trace=max(paired,key=lambda item:item[0])
-        return (gate,direction,road|trace),True
+    for _,gate,direction,trace in sorted(paired,key=lambda item:-item[0]):
+        candidate=gate,direction,road|trace
+        if view_score(candidate)>=0:return candidate,True
+    # A high view can crop the sign and one door. Validate a continuous
+    # approach below a dark opening and a fork instead of guessing its side.
+    upper=[]
+    for x,y in red:
+        if not (6<=y<=26 and (x<95 or x>225)):continue
+        if f[4*(320*y+x)+2]<175:continue
+        if sum((x+i,y+j) in red for i in (-1,0,1) for j in (-1,0,1))<7:continue
+        if any(math.hypot(x-a,y-b)<6 for a,b in upper):continue
+        upper.append((x,y))
+    top=None
+    for x,y in upper:
+        for delta in (-21,-17,-13,-9,9,13,17,21):
+            u=x+delta
+            if not (10<=u<310 and (u<96 or u>224)):continue
+            for v in range(max(14,y),min(31,y+10),3):
+                depth=sum((u+i,v+j) in dark for i in range(-5,6) for j in range(-5,6))
+                if depth<80 or any(abs(a-u)<16 and abs(b-v)<16 for a,b in blue):continue
+                for angle in (-.39,-.2,0,.2,.39):
+                    direction=math.sin(angle),math.cos(angle)
+                    dx,dy=direction
+                    widths=[sum((round(u+t*dx-i*dy),round(v+t*dy+i*dx)) in road
+                                for i in range(-5,6)) for t in range(10,43,4)]
+                    if sum(n>=5 for n in widths)<6:continue
+                    value=sum(widths)+depth*.3
+                    if top and value<=top[0]:continue
+                    candidate=(u,v),direction,road
+                    if junction(*candidate):top=value,candidate
+    if top:return top[1],False
     markers=[]
     for x,y in red:
         if not field(x,y):continue
@@ -255,7 +310,8 @@ def detect_exit(f):
                     if sum(hits)<12 or sum(val>=2 for val in hits)<4:continue
                     if not approach((u,v),(dx,dy),road):continue
                     score=sum(hits)*4+density+count
-                    if best is None or score>best[0]:best=score,(u,v),(dx,dy)
+                    if (best is None or score>best[0]) and view_score(((u,v),(dx,dy),road))>=0:
+                        best=score,(u,v),(dx,dy)
     if not best:return
     _,gate,direction=best
     return (gate,direction,road),False
@@ -304,7 +360,7 @@ def exit_sites(gate,direction,road,occupied):
     return list(dict.fromkeys(q for _,q in sorted(points,reverse=True)))
 
 
-def inner_sites(gate,direction,road,frame):
+def inner_sites(gate,direction,road,frame,radius=109):
     """Follow the approach through the first junction onto the inner lanes."""
     from collections import Counter
     counts=Counter((x//4,y//4) for x,y in road)
@@ -327,7 +383,7 @@ def inner_sites(gate,direction,road,frame):
         for y in range(34,120,3):
             q=x,y
             dist=math.dist(q,gate)
-            if not 49<dist<109 or math.dist(q,(160,90))<8:continue
+            if not 49<dist<radius or math.dist(q,(160,90))<8:continue
             if (x-u)*dx+(y-v)*dy<30:continue
             if not clear_ground(q,road):continue
             # Keep clear of the tree, presents, dark building tops and HUD.
@@ -352,21 +408,25 @@ def scout(game,f):
     def assess(f):
         if waiting(f) or not game.board(f):return False
         found,initial=ranked_view(f)
+        elapsed=w.clock()-game.search_start
         if not found or initial<0:return False
         merit=initial
-        if free:
+        fast=(initial>=175 or (70<=initial<100 and found[0][1]<55)) and found[1][1]>.86 and junction(*found)
+        if free and not fast and elapsed<4:
             # Sample both sides before committing. Return in equal steps
             # and measure again: camera collisions can change the pose.
             best,current=0,0
             score=initial
-            for dest in (1,2,1,0,-1,-2):
+            for dest in ((1,0,-1) if getattr(game,'cooperative',False) else (1,2,1,0,-1,-2)):
                 if dest==2 and best==0 and score<0:continue
                 if dest==current:continue
                 f=change(dx=40*(dest-current))
                 current=dest
+                if dest==0:continue
                 sample,score=ranked_view(f)
                 if score>merit+1 or (merit<0 and score>=0):
                     best,merit,found=dest,score,sample
+                if merit>=175 and found[1][1]>.86 and junction(*found):break
             while current!=best:
                 step=1 if best>current else -1
                 f=change(dx=40*step)
@@ -378,7 +438,7 @@ def scout(game,f):
                 return False
             found=actual
         elif initial<0:return False
-        again=game.frame(.13)
+        again=game.frame(.09)
         if waiting(again) or not game.board(again):return False
         other,confidence=ranked_view(again)
         if confidence<(100 if merit>=100 else 0) or math.dist(found[0],other[0])>7:return False
@@ -390,6 +450,10 @@ def scout(game,f):
         game.paired_gate=confidence>=100
         game.exit_gate,game.exit_direction,game.layout=other
         game.inner=inner_sites(*other,again)
+        # Direction and permission to deploy always come from the strict
+        # two-frame portal check. A graph may only reorder valid positions.
+        game.paths=gate_paths(other,again)
+        if game.paths:game.report('log',game.paths.describe())
         elapsed=w.clock()-getattr(game,'search_start',w.clock())
         game.report('log','Поиск выхода · %.1f с · точек у ворот %d · у развилки %d'%(elapsed,len(close),len(game.inner)))
         game.ring=True
@@ -409,11 +473,17 @@ def scout(game,f):
         current=game.frame(0)
         if waiting(current) or not game.board(current):raise InterruptedError()
         w.adjust_view(game.target,game.halt,game.pos,**motion)
-        frame=game.frame(.11)
+        frame=game.frame(.07 if motion.get("dx",0)>90 else .11)
         if waiting(frame) or not game.board(frame):raise InterruptedError()
         return frame
     try:
-        if game.zoomed and assess(f):return True
+        # Preserve a good overhead start instead of tilting past the gate.
+        if not game.zoomed:
+            start,quality=ranked_view(f)
+            if quality>=0 and start[1][1]>.86 and junction(*start) and assess(f):
+                game.zoomed=True
+                return True
+        elif assess(f):return True
         if ceiling(f):
             game.report('log','Потолок перекрывает поле. Приближаю камеру.')
             f=change(wheel=2)
@@ -430,6 +500,7 @@ def scout(game,f):
                     if assess(f):return True
                     break
                 if assess(f):return True
+            if getattr(game,'cooperative',False):return False
         if not getattr(game,'swept',False):
             game.swept=True
             for _ in range(2):
@@ -441,16 +512,30 @@ def scout(game,f):
                     break
                 if assess(f):return True
                 if p.dist2(p.map_view(old),p.map_view(f))<8**2:break
-        for _ in range(7):
-            f=change(dx=94)
+        sweep=getattr(game,'sweep_count',0)
+        cooperative=getattr(game,'cooperative',False)
+        start=getattr(game,'sweep_step',0)
+        for step in range(start,7):
+            # Cover entrance-only sectors quickly on the initial sweep.
+            # A second pass uses smaller steps in case the exit was skipped.
+            stride=94 if sweep%2==0 else 56
+            if sweep%2==0 and entrance_view(f):stride=136
+            f=change(dx=stride)
             if ceiling(f):
                 f=change(wheel=1)
                 if ceiling(f):f=change(dy=-32)
             if assess(f):return True
-        # Alternate modest zoom adjustments without accumulating height.
-        game.ring_zoom=1-getattr(game,'ring_zoom',0)
-        f=change(wheel=2 if game.ring_zoom else -2)
-        if ceiling(f):f=change(wheel=2)
+            game.sweep_step=step+1
+            if cooperative and step-start>=1 and step<6:return False
+        game.sweep_step=0
+        # Change pitch as well as distance rather than orbiting at
+        # the same height when the top of the portal remains cropped.
+        game.sweep_count=sweep+1
+        motion=({'dy':40},{'wheel':-2},{'dy':-40},{'wheel':2})[sweep%4]
+        game.report('log','Выход не подтверждён · меняю высоту или масштаб · обзор %d'%(sweep+2))
+        f=change(**motion)
+        if ceiling(f):
+            f=change(**{k:-v for k,v in motion.items()})
         if assess(f):return True
     except InterruptedError:return False
     return False
@@ -459,6 +544,15 @@ def sites(game):
     occupied=[*game.units.values(),*game.unverified.values()]
     close=exit_sites(game.exit_gate,game.exit_direction,game.layout,occupied)
     inside=[q for q in getattr(game,'inner',()) if all(math.dist(q,u)>=8 for u in occupied)]
+    graph=getattr(game,'paths',None)
+    if graph and inside:
+        # Cover the junction first, then expand along the least defended
+        # approach. Keep the existing spacing, floor and route restrictions.
+        uncovered={q for q in graph.connected if not any(math.dist(routes.pixel(q),u)<20 for u in occupied)}
+        def priority(q):
+            cells=[r for r in uncovered if math.dist(routes.pixel(r),q)<22]
+            return sum(1+min(2,graph.hubs[r]) for r in cells)
+        inside.sort(key=priority,reverse=True)
     # Spread the first probes so an obstructed patch cannot monopolize a turn.
     def spread(choices):
         head=[]
@@ -466,7 +560,20 @@ def sites(game):
             if all(math.dist(q,u)>=9 for u in head):head.append(q)
             if len(head)==12:break
         return head
-    if len(occupied)<3:return list(dict.fromkeys(spread(close)+close))
+    if getattr(game,'wide',False) and inside:
+        return list(dict.fromkeys(spread(inside)+spread(close)+inside+close))
+    if len(occupied)<3 and close:
+        u,v=game.exit_gate
+        dx,dy=game.exit_direction
+        def lateral(q):return (q[0]-u)*dy-(q[1]-v)*dx
+        if len(occupied)==1:
+            close.sort(key=lambda q:lateral(q)*lateral(occupied[0])>=0)
+        if len(occupied)==2:
+            fork=junction(game.exit_gate,game.exit_direction,game.layout)
+            if fork:
+                close.sort(key=lambda q: not (math.dist(q,fork)<=30 and
+                    (q[0]-fork[0])*dx+(q[1]-fork[1])*dy>=6))
+        return list(dict.fromkeys(spread(close)+close))
     a,b=spread(close),spread(inside)
     if len(occupied)>=3 and inside:
         a,b=b,a

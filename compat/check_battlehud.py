@@ -36,6 +36,22 @@ def run():
             hud.change(game)
             hud.change(game)
             assert len(actions)==clicks
+    import director as d
+    for case in ('success','max','changed','insufficient','nochange'):
+        clicks=[]
+        game=SimpleNamespace(pending=None,receipt=None,panel=2,blocked_up={},level={},
+             frame=lambda delay:None,move=lambda *args:object(),aim=lambda a:None,
+             press=lambda a:clicks.append(a),report=lambda *args:None,grab=lambda:None)
+        seen=[]
+        def sample(*args):
+            seen.append(1)
+            if case=='max':return None
+            return ((42,75),13 if case=='changed' and len(seen)>2 else 11,1800)
+        with substitute(hud,offer=sample),substitute(w,balance=lambda grab:100 if case=='insufficient' else 9000),substitute(
+                p,side_panel=lambda *a,**kw:(42,75,1) if case=='nochange' else (43,76,2)):
+            assert d.Match.panel_upgrade(game,2,None,None,(253,127))==(case=='success')
+            assert len(clicks)==int(case in ('success','nochange'))
+    print('OK: stable price fallback, max, changed offer, insufficient funds, no duplicate clicks')
     print('OK: split name and LVL, correct increment, no duplicate speed actions')
 
 if __name__=='__main__':run()

@@ -20,6 +20,7 @@ import placement
 import endless
 import practice as demo
 import night
+import multi
 
 DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'WavePilot' / 'Runs'
 LOG = DATA.parent / 'WavePilot.log'
@@ -195,6 +196,140 @@ class Overlay:
         w.pin_overlay(self.hwnd,owner,self.WIDTH,self.HEIGHT,playing)
 
 
+class WindowPanel:
+    """All Tk state stays on the main thread. Workers receive immutable jobs."""
+    def __init__(self,app,preview=None):
+        self.app=app
+        self.preview=preview
+        self.rows={}
+        self.widgets=[]
+        self.title_click=tk.BooleanVar(value=True)
+        win=self.win=tk.Toplevel(app.root)
+        if preview is not None:win.withdraw()
+        win.title('WavePilot   /   Окна Roblox')
+        win.configure(bg=BG)
+        win.minsize(820,445)
+        win.geometry('866x510')
+        win.protocol('WM_DELETE_WINDOW',self.close)
+        top=panel(win,INK,padx=22,pady=17)
+        top.pack(fill='x')
+        self.refresh_btn=button(top,'Обновить окна',self.refresh,'#253b5b')
+        self.refresh_btn.pack(side='right')
+        label(top,'Окна Roblox',21,WHITE,True).pack(anchor='w')
+        label(top,'У каждого окна свой режим. Мышь и камера работают по очереди.',14,MINT).pack(anchor='w',pady=(4,0))
+        bottom=panel(win,WHITE,padx=20,pady=12)
+        bottom.pack(side='bottom',fill='x')
+        self.start_btn=button(bottom,'Запустить выбранные',self.start)
+        self.start_btn.pack(side='right')
+        button(bottom,'End   Стоп',app.stop,'#ffeced',RED).pack(side='right',padx=10)
+        self.note=label(bottom,'',13,MUTED,wraplength=428)
+        self.note.pack(side='left',fill='both',expand=True)
+        options=panel(win,BG,padx=20,pady=10)
+        options.pack(side='bottom',fill='x')
+        self.options=[]
+        line=panel(options,BG)
+        line.pack(side="bottom",fill="x",pady=(3,0))
+        for var,name in ((app.auto_turn,'Обзор карты'),(app.unlimited,'Без тайм-аута'),
+                         (app.repeat_win,'Повтор после победы'),(app.repeat_loss,'После поражения'),
+                         (self.title_click,'Разрешить клик по видимому заголовку Roblox, если Windows блокирует переключение')):
+            check=tk.Checkbutton(line if var==self.title_click else options,text=name,
+                       variable=var,font=font(13),fg=INK,bg=BG,activebackground=BG,bd=0)
+            check.pack(side='left',padx=(0,12))
+            self.options.append(check)
+        label(win,'Лучше выбрать 1280 × 720 или больше. Оставь заголовки видимыми. Во время работы не двигай окна и мышь.',
+              13,MUTED).pack(anchor='w',padx=22,pady=11)
+        box=panel(win,WHITE)
+        box.pack(expand=True,fill='both',padx=20)
+        scroll=ttk.Scrollbar(box,orient='vertical')
+        scroll.pack(side='right',fill='y')
+        view=tk.Canvas(box,bg=WHITE,highlightthickness=0,yscrollcommand=scroll.set)
+        view.pack(fill='both',expand=True)
+        scroll.config(command=view.yview)
+        self.list=panel(view,WHITE)
+        item=view.create_window(0,0,anchor='nw',window=self.list)
+        view.bind('<Configure>',lambda ev:view.itemconfig(item,width=ev.width))
+        self.list.bind('<Configure>',lambda ev:view.config(scrollregion=view.bbox('all')))
+        self.refresh()
+
+    def close(self):
+        if self.app.action=='multi':
+            self.app.stop()
+            return
+        self.win.withdraw()
+
+    def lock(self,running):
+        for widget in self.options+self.widgets+[self.start_btn,self.refresh_btn]:
+            widget.config(state='disabled' if running else 'readonly' if isinstance(widget,ttk.Combobox) else 'normal')
+
+    def refresh(self):
+        if self.app.busy:return
+        old={(item.hwnd,item.pid):(use.get(),menu.get()) for item,use,menu,status in self.rows.values()}
+        for child in self.list.winfo_children():child.destroy()
+        self.rows.clear()
+        self.widgets.clear()
+        try:items=multi.windows() if self.preview is None else self.preview
+        except RuntimeError as err:
+            self.note.config(text=str(err),fg=RED)
+            return
+        self.note.config(text='Отметь окна и выбери режим для каждого. End остановит все матчи.',fg=MUTED)
+        if not items:
+            label(self.list,'Нет видимых окон Roblox. Разверни игру и нажми «Обновить окна».',15,INK).pack(pady=32)
+        for n,item in enumerate(items,1):
+            row=panel(self.list,WHITE if n%2 else '#f7f9fd',padx=12,pady=11)
+            row.pack(fill='x')
+            enabled,route=old.get((item.hwnd,item.pid),(False,'1.4' if n==1 else 'Endless'))
+            use=tk.BooleanVar(value=enabled)
+            check=tk.Checkbutton(row,text='№%d'%n,variable=use,font=font(15,True),fg=INK,
+                                 bg=row['bg'],activebackground=row['bg'],bd=0)
+            check.pack(side='left')
+            x,y,width,height=item.rect
+            label(row,'PID %d\n%d × %d   (%d, %d)'%(item.pid,width,height,x,y),13,INK,width=24).pack(side='left',padx=9)
+            menu=ttk.Combobox(row,values=tuple(multi.ROUTES),state='readonly',font=font(14),width=17)
+            menu.set(route)
+            menu.pack(side='left')
+            status=label(row,'Увеличь окно до 900 × 500' if width<900 or height<500 else 'Ожидает запуска',13,MUTED,wraplength=318)
+            status.pack(side='left',padx=(16,0),fill='x',expand=True)
+            self.rows[item.hwnd]=item,use,menu,status
+            self.widgets.extend((check,menu))
+
+    def start(self):
+        app=self.app
+        if self.preview is not None or app.busy or app.closing:return
+        jobs=[multi.Job(item,multi.ROUTES[menu.get()],n)
+              for n,(item,use,menu,_) in enumerate(self.rows.values(),1) if use.get()]
+        if not jobs:
+            self.note.config(text='Отметь хотя бы одно окно Roblox.',fg=RED)
+            return
+        try:
+            owner=w.foreground()
+            if owner!=w.ancestor(self.win.winfo_id(),2):
+                raise RuntimeError('Перейди в «Окна Roblox» и запусти ещё раз.')
+            for job in jobs:multi.validate(job.window)
+            options=(int(app.delay.get()),app.auto_turn.get(),app.unlimited.get(),app.repeat_loss.get(),app.repeat_win.get())
+            app.root.attributes('-topmost',False)
+            app.halt.clear()
+            app.action='multi'
+            app.busy=True
+            self.lock(True)
+            for _,use,_,status in self.rows.values():status.config(text='В очереди' if use.get() else 'Не выбрано',fg=MUTED)
+            self.note.config(text='Окон в работе · %d. End остановит все матчи.'%len(jobs),fg=BLUE)
+            app.flag.config(text='●   ОКОН   %d'%len(jobs))
+            app.status('Автопроход в выбранных окнах. Для остановки нажми End.')
+            app.worker=threading.Thread(target=app.multi_process,
+                       args=(jobs,owner,options,self.title_click.get()),daemon=False)
+            app.worker.start()
+        except Exception as exc:
+            app.busy=False
+            app.action=None
+            self.lock(False)
+            app.pin()
+            app.flag.config(text='●   ГОТОВ')
+            self.note.config(text=str(exc),fg=RED)
+
+    def update(self,hwnd,msg):
+        if hwnd in self.rows:self.rows[hwnd][3].config(text=msg,fg=RED if msg.startswith('Стоп') else BLUE)
+
+
 class App:
     def __init__(self,root):
         self.root=root
@@ -204,6 +339,7 @@ class App:
             root.iconbitmap(str(BASE/'wave.ico'))
         root.minsize(852,648)
         root.geometry('912x668')
+        self.window_panel=None
         self.exercise=None
         self.events=queue.Queue()
         self.halt=threading.Event()
@@ -256,8 +392,9 @@ class App:
         bar=panel(body,WHITE,padx=20,pady=14)
         bar.pack(fill='x',pady=(0,14))
         button(bar,'Учебное поле   →',self.practice,SOFT,BLUE).pack(side='right')
+        button(bar,'Окна Roblox',self.show_windows).pack(side='right',padx=(0,8))
         label(bar,'Выбери профиль или запиши свой пример',16,INK,True).pack(anchor='w')
-        label(bar,'Мини-панель пропускает клики в игру. F7 — пуск или продолжение, End — стоп.',13,MUTED).pack(anchor='w',pady=(4,0))
+        label(bar,'F7 — пуск или продолжение, End — стоп.',13,MUTED).pack(anchor='w',pady=(4,0))
         area=panel(body,BG)
         area.pack(fill='both',expand=True)
         area.columnconfigure(0,weight=4,uniform='wide')
@@ -293,7 +430,7 @@ class App:
         foot=panel(right,WHITE)
         foot.pack(side='bottom',fill='x',pady=(6,0))
         self.strict=tk.BooleanVar(value=False)
-        self.smart_box=tk.Checkbutton(foot,text='Автоплан 2.6',variable=self.smart,font=font(13),fg=INK,
+        self.smart_box=tk.Checkbutton(foot,text='Автоплан',variable=self.smart,font=font(13),fg=INK,
                        selectcolor=WHITE,activebackground=WHITE,bg=WHITE,bd=0,command=self.redraw)
         self.smart_box.pack(side='left')
         self.strict_box=tk.Checkbutton(foot,text='Строго',variable=self.strict,font=font(13),fg=INK,
@@ -326,6 +463,27 @@ class App:
         root.protocol('WM_DELETE_WINDOW',self.close)
         root.bind('<Map>',self.on_map,add='+')
         root.after(12,self.poll)
+
+    def show_windows(self):
+        if self.busy:return
+        if not self.window_panel:self.window_panel=WindowPanel(self)
+        else:
+            self.window_panel.win.deiconify()
+            self.window_panel.refresh()
+        self.window_panel.win.lift()
+
+    def multi_process(self,jobs,owner,options,title_click):
+        def send(key,value):self.events.put((key,value))
+        awake=False
+        try:
+            awake=w.keep_awake(True)
+            if not awake:send('log','Windows не приняла запрос на блокировку сна.')
+            send('result',multi.run(jobs,owner,self.halt,send,options,title_click))
+        except w.Stopped:send('result','Все окна остановлены пользователем.')
+        except Exception as err:send('error',str(err))
+        finally:
+            if awake:w.keep_awake(False)
+            send('end',None)
 
     def pin(self):
         self.root.attributes('-topmost',self.pinned.get())
@@ -686,7 +844,13 @@ class App:
         was_busy=self.busy
         while not self.events.empty():
             event,value=self.events.get_nowait()
-            if event=='end':
+            if event=='window':
+                self.window_panel.update(*value)
+            elif event=='end':
+                if self.action=='multi':
+                    self.window_panel.lock(False)
+                    self.window_panel.note.config(text=self.msg['text'],fg=self.msg['fg'])
+                    self.pin()
                 self.busy=False
                 self.action=None
                 self.flag.config(text='●   ГОТОВ')
@@ -732,10 +896,13 @@ class App:
             if self.busy and w.END in pressed:
                 self.stop()
             return
-        if toggle:
+        if toggle and self.action!='multi':
             self.toggle_mini()
             return
         if was_busy or self.busy or len(pressed)!=1:
+            return
+        if self.window_panel and w.foreground()==w.ancestor(self.window_panel.win.winfo_id(),2):
+            if w.F7 in pressed:self.window_panel.start()
             return
         if w.F7 in pressed and not self.profile and not self.night and not getattr(self,'autonomous',False) and (
                 w.foreground()==w.ancestor(self.root.winfo_id(),2)):
@@ -766,7 +933,20 @@ def verify_runtime():
     root=tk.Tk()
     try:
         root.withdraw()
-        ttk.Combobox(root, values=('test',)).destroy()
+        from types import SimpleNamespace
+        flags={name:tk.BooleanVar(root,value=True) for name in ('auto_turn','unlimited','repeat_loss','repeat_win')}
+        preview=SimpleNamespace(root=root,busy=False,stop=lambda:None,**flags)
+        items=[multi.Window(n,n+100,(n*960,40,960,540)) for n in (1,2)]
+        dialog=WindowPanel(preview,items)
+        dialog.rows[1][1].set(True)
+        dialog.refresh()
+        dialog.lock(True)
+        dialog.update(1,'Проверка')
+        dialog.lock(False)
+        if (not dialog.rows[1][1].get() or dialog.rows[2][1].get() or
+                [row[2].get() for row in dialog.rows.values()]!=['1.4','Endless']):
+            raise RuntimeError('Не удалось проверить выбор окон.')
+        dialog.win.destroy()
         root.update_idletasks()
         if (BASE/'wave.ico').exists():
             root.iconbitmap(str(BASE/'wave.ico'))

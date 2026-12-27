@@ -1,0 +1,28 @@
+WavePilot 4.0.0 • Windows x64
+
+WavePilot dynamically links to the unmodified Qt 6.12.1 Core, Gui, Widgets and
+platform plugins from MSYS2. Qt is available under the GNU LGPL version 3.
+See qt6-base/LGPL-3.0-only.txt and qt6-base/GPL-3.0-only.txt. The DLLs are
+replaceable. The user may modify the libraries and reverse engineer the
+application for debugging those changes. The WavePilot source archive contains
+build instructions, code and exact dependency package names and checksums.
+Qt sources and corresponding MSYS2 build recipes are available from
+https://download.qt.io/archive/qt/6.12/6.12.1/submodules/
+https://github.com/msys2/MINGW-packages/tree/master/mingw-w64-qt6-base
+https://repo.msys2.org/mingw/sources/
+
+OpenCV 5.1.0 is used under Apache License 2.0. Additional bundled notices are
+in opencv5/. OpenCV sources are available at https://github.com/opencv/opencv
+ONNX Runtime 1.20.1 is an optional runtime. See ONNX-Runtime.txt and ONNX-Notices.txt.
+No external ONNX segmentation model is included. Only load models from a trusted source.
+
+Additional dependency information is in dependencies.json and the license
+subdirectories. The UCRT64 libraries come from https://repo.msys2.org/mingw/ucrt64/
+The GCC runtime libraries use GPLv3 with the GCC Runtime Library Exception.
+https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html
+https://www.gnu.org/licenses/gcc-exception-3.1.html
+The compatibility program uses its own runtime. See compat/licenses and
+compat/README.txt for its third-party components.
+
+WavePilot is independent of Roblox Corporation. No game files or screenshots
+are included in the distribution.

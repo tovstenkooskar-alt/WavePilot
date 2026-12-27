@@ -89,6 +89,9 @@ class Game(d.Match):
     def __init__(self,target,cap,halt,report,delay,turn,unlimited,monitor):
         super().__init__(SimpleNamespace(steps=[]),[],target,cap.grab,halt,report,.72,delay,turn,unlimited,monitor)
         self.capture=cap
+        self.cooperative=False
+        self.resuming=False
+        self.menu_after=0
         self.route=None
         self.voted=None
         self.board_since=None
@@ -99,9 +102,18 @@ class Game(d.Match):
         self.current=None
         self.next_scan=0
         self.next_boost=0
+        self.wide=False
+        self.stalled_since={}
+        self.expanded_targets=set()
+        self.boost_until=0
         self.balance_misses=0
         self.saving_since=None
         self.rejects=0
+
+    def idle(self,seconds):
+        # Only idle polling can be shortened. Never shorten input dwell,
+        # camera settling, confirmation frames or payment reconciliation.
+        self.halt.wait(min(seconds,.09) if self.cooperative else seconds)
 
     def card_control(self,card):return Control(self,card)
 
@@ -137,13 +149,16 @@ class Game(d.Match):
         if ranked:
             origin=ranked[0][1]
         else:
-            if not self.ring:self.layout=d.lanes(f)
+            if not self.ring:self.layout=d.road_map(f)
+            elif occupied and not self.wide:
+                self.wide=True
+                self.inner=endless.inner_sites(self.exit_gate,self.exit_direction,self.layout,f,150)
             if not occupied:self.surveyed=False
             self.report('status','Не вижу подходящего места у дороги. Проверяю поле заново.')
-            self.halt.wait(.45)
+            self.idle(.45)
             if occupied and w.clock()>=self.next_boost:
                 self.next_boost=w.clock()+5
-                self.extras(w.balance(self.grab))
+                self.extras(w.balance(self.grab),all_full=True)
             return
         card=action((x,161),self.target.size)
         card.spend=self.cards[x]
@@ -153,6 +168,46 @@ class Game(d.Match):
         self.buy_indices.append(self.current)
         self.report('status','Без записи · карточка $%d · ищу место'%card.spend)
 
+    def redirect(self,i,slot,f):
+        if self.receipt is not None:return False
+        now=w.clock()
+        elapsed=now-self.stalled_since.setdefault(slot,now)
+        if self.ring and not self.wide and (elapsed>=15 or self.attempt.get(i,0)>=24):
+            self.wide=True
+            base=self.pending[1] if self.pending else f
+            self.inner=endless.inner_sites(self.exit_gate,self.exit_direction,self.layout,base,150)
+            self.candidates=endless.sites(self)
+            self.attempt[i]=0
+            self.report('log','Расширяю поиск вдоль соседних веток · точек %d'%len(self.candidates))
+        if elapsed<60:return False
+        if self.pending:
+            card=self.steps[i-1]
+            control=self.card_control(card)
+            if not self.board(f) or p.side_panel(f,(253,128),after=True):return False
+            if m.placement_label(f) or control.state(f)=='after':
+                self.aim(card)
+                if not control.inspect(self.frame(.12))[0]:return False
+                self.press(card)
+            self.aim(action((160,84),self.target.size))
+            for delay in (.2,.12):
+                fresh=self.frame(delay)
+                if not self.board(fresh) or m.placement_label(fresh) or control.state(fresh)=='after':
+                    return False
+            self.pending=None
+        self.stalled_since.pop(slot,None)
+        self.skip[slot]=now+12
+        self.current=None
+        self.saving_since=None
+        self.rejects=0
+        self.boost_until=now+12
+        self.report('log','Минута без установки. Проверяю прокачку других юнитов.')
+        if not self.units and not self.unverified and self.turn:
+            self.surveyed=False
+            self.ring=None
+            self.zoomed=False
+            self.wide=False
+        return True
+
     def cycle(self):
         f=self.frame(.12)
         if self.route==endless.MODE:
@@ -161,32 +216,56 @@ class Game(d.Match):
                 if endless.menu(f):
                     if self.surveyed:raise NewRound()
                     endless.vote(self,f)
-                self.halt.wait(.3)
+                self.idle(.3)
                 return
         elif self.route and mapmenu.menu_hint(f) and mapmenu.inspect(self.reader.grab(),self.route):
             if self.surveyed:raise NewRound()
             self.report('status','Без записи · выбор %d.%d'%self.route)
-            if mapmenu.navigate(self,self.reader,self.route):self.halt.wait(1.3)
-            else:self.halt.wait(.35)
+            if self.cooperative:
+                if w.clock()>=self.menu_after:
+                    mapmenu.navigate(self,self.reader,self.route)
+                    self.menu_after=w.clock()+1.1
+                else:self.halt.wait(.16)
+            elif mapmenu.navigate(self,self.reader,self.route):self.halt.wait(1.3)
+            else:self.idle(.35)
             return
+        if self.resuming:
+            self.resuming=False
+            if self.pending and self.receipt is None:
+                # The game can cancel a selection on blur. Require a live
+                # selection again. Do not lose an outstanding payment check.
+                card=self.steps[self.pending[0]-1]
+                control=self.card_control(card)
+                def selected(img):
+                    return self.board(img) and (m.placement_label(img) or control.state(img)=='after')
+                if not selected(f) and not selected(self.frame(.12)):
+                    self.pending=None
+                    self.current=None
+                    self.next_scan=0
+                    self.report('log','После смены окна выбор карточки пропал. Проверяю HUD заново.')
+                    return
         if self.current is not None:
             if not self.surveyed and not self.pending:
                 self.current=None
                 return
             i=self.current
             slot=self.steps[i-1].anchor[0]
+            if self.redirect(i,slot,f):return
             if self.pending is None:
                 cash=w.balance(self.grab)
                 if cash is None or cash<self.prices[i]:
                     self.current=None
                     return
             if self.buy(i):
+                self.stalled_since.clear()
+                self.wide=False
                 self.history.append(slot)
                 self.saving_since=None
                 self.current=None
                 self.rejects=0
                 self.next_boost=w.clock()+2
             elif self.limit_hit:
+                self.stalled_since.pop(slot,None)
                 self.current=None
                 self.saving_since=None
                 self.rejects=0
@@ -198,37 +277,37 @@ class Game(d.Match):
                     self.current=None
                     self.rejects=0
                     self.next_scan=0
-                self.halt.wait(.3)
+                self.idle(.3)
             elif not self.unlimited and self.attempt.get(i,0)>=36 and not self.receipt:
                 raise RuntimeError('Не найдено место. Включите расстановку без тайм-аута.')
             return
         if not self.cards or w.clock()>=self.next_scan:self.scan()
         if not self.cards or not self.board(f):
             self.report('status','Жду нижние карточки с ценами. Открой уровень. End — стоп.')
-            self.halt.wait(.65)
+            self.idle(.65)
             return
         if p.side_panel(f,(253,128),after=True):
             if not self.steps:
                 self.report('status','Закрой панель юнита для старта. End — стоп.')
-                self.halt.wait(.45)
+                self.idle(.45)
                 return
             self.close()
             return
         if not self.steps and self.manual_preview(f):
             self.report('status','Вижу активный силуэт. Ожидаю завершения ручной установки.')
-            self.halt.wait(.6)
+            self.idle(.6)
             return
         if not self.surveyed:
             if self.route==endless.MODE:
                 if self.board_since is None:self.board_since=w.clock()
                 if w.clock()-self.board_since < (.8 if self.voted else 2.5):
                     self.report('status','Жду завершения голосования перед обзором.')
-                    self.halt.wait(.2)
+                    self.idle(.2)
                     return
                 f=self.frame(.12)
                 if endless.waiting(f) or not self.board(f):return
                 if self.voted:
-                    try:endless.advance(self.voted)
+                    try:endless.advance(self.voted,getattr(self,'vote_file',None))
                     except OSError:self.report('log','Не удалось сохранить следующий голос.')
                     self.voted=None
                 if not endless.scout(self,f):return
@@ -251,16 +330,19 @@ class Game(d.Match):
                     self.layout=None
                     self.rejected.clear()
                     w.adjust_view(self.target,self.halt,self.pos,dx=64)
-            self.halt.wait(.35)
+            self.idle(.35)
             return
         self.balance_misses=0
-        battlehud.change(self)
+        if self.units or self.unverified or self.route!=endless.MODE:battlehud.change(self)
         now=w.clock()
+        if now<self.boost_until and (self.units or self.unverified):
+            if not self.extras(cash,all_full=True):self.idle(.4)
+            return
         full={x for x in self.cards if self.capped(x)}
         available={x:c for x,c in self.cards.items() if x not in full}
         if not available:
             self.report('status','Все карточки достигли лимита · проверяю прокачку.')
-            if not self.extras(cash,all_full=True):self.halt.wait(.55)
+            if not self.extras(cash,all_full=True):self.idle(.55)
             return
         slot=pick(available,cash,self.history,{x for x,t in self.skip.items() if t>now})
         if slot is None and (full or self.units or self.unverified):
@@ -283,11 +365,11 @@ class Game(d.Match):
                 if self.saving_since is None:self.saving_since=now
                 if now-self.saving_since<min(30,8+count*4):
                     self.report('status','Без записи · коплю на новую карточку $%d · баланс $%d'%(min(new),cash))
-                    self.halt.wait(.45)
+                    self.idle(.45)
                     return
         if slot is None:
             self.report('status','Без записи · баланс $%d · жду доступную карточку'%cash)
-            self.halt.wait(.52)
+            self.idle(.52)
             return
         self.plan(slot,f)
 

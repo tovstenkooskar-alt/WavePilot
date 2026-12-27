@@ -71,6 +71,7 @@ def navigate(game,reader,choice):
     missing=0
     began=w.clock()
     while True:
+        if getattr(game,'cooperative',False) and w.clock()-began>1.3:return False
         game.frame(.1)
         state=inspect(reader.grab(),choice)
         if not state:
@@ -101,6 +102,7 @@ def navigate(game,reader,choice):
         previous=None
         game.frame(.4)
         if kind=='vote':return True
+        if getattr(game,'cooperative',False):return False
 
 def menu_hint(f):
     if not isinstance(f,(bytes,bytearray)) or len(f)!=320*180*4:return False

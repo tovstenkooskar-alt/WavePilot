@@ -172,5 +172,52 @@ def run():
                     expected=(319-cx if reverse else cx,90+(gate[1]-90)*scale)
                     assert found and e.math.dist(found[0],expected)<7
             print('OK: gate at five scales in both orientations')
+        if len(sys.argv)>10:
+            dim=Path(sys.argv[10]).read_bytes()
+            assert not e.locate_exit(dim)
+            # Approximate the field behind the defeat overlay for offline tests only.
+            sample=dim.translate(bytes(min(255,v*5) for v in range(256)))
+            for reverse in (False,True):
+                img=sample if not reverse else b''.join(sample[k:k+4] for y in range(180)
+                     for x in reversed(range(320)) for k in [4*(320*y+x)])
+                found,score=e.ranked_view(img)
+                assert score>0 and e.math.dist(found[0],(90 if reverse else 229,16))<7
+                motions.clear()
+                game.frame=lambda t:img
+                game.units={}
+                with substitute(e.w,adjust_view=lambda *a,**kw:motions.append(kw)):
+                    assert e.scout(game,img) and not motions
+                game.exit_gate,game.exit_direction,game.layout=found
+                game.inner=e.inner_sites(*found,img)
+                game.units={}
+                for i in range(4):game.units[i]=e.sites(game)[0]
+                x=game.exit_gate[0]
+                assert (game.units[0][0]-x)*(game.units[1][0]-x)<0
+                print('Partial door, fork and approaches:',game.exit_gate,list(game.units.values()))
+        game.units={}
+        game.turn=False
+        game.search_start=0
+        game.halt=SimpleNamespace(wait=lambda t:None)
+        game.frame=lambda t:frame
+        with substitute(e.w,clock=lambda:3.9):
+            assert not e.scout(game,frame)
+        if len(sys.argv)>11:
+            entrances=Path(sys.argv[11]).read_bytes()
+            assert e.entrance_view(entrances)
+            assert not e.locate_exit(entrances)
+            mirrored=b''.join(entrances[i:i+4] for y in range(180) for x in range(319,-1,-1)
+                              for i in [4*(320*y+x)])
+            assert not e.locate_exit(mirrored)
+            game.surveyed=False
+            game.frame=lambda t:entrances
+            with substitute(e.w,clock=lambda:60):
+                assert not e.scout(game,entrances) and not game.surveyed
+                motions.clear()
+                game.turn=game.zoomed=game.swept=True
+                game.frame=lambda t:good if motions else entrances
+                with substitute(e.w,adjust_view=lambda *a,**kw:motions.append(kw)):
+                    assert e.scout(game,entrances) and motions==[dict(dx=136)]
+                    assert e.verify(game,good) and not e.verify(game,entrances)
+            print('OK: no entrance-side deployment after timeout, turn and verify exit')
         print('OK: both vote scales, no camera motion over voting, entrance rejected')
 if __name__=='__main__':run()

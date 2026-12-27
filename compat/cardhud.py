@@ -53,7 +53,10 @@ def decode(pts,size):
         shape=night._glyph_mask(glyph)
         ranks=sorted((min((shape^ref).bit_count() for ref in templates),c)
                       for c,templates in CHARS.items() if c in ('$' if i==0 else '0123456789'))
-        if ranks[0][0]>63 or (i and ranks[1][0]-ranks[0][0]<10):return
+        # Five-pixel glyphs can merge a 2 into a 5. Skip ambiguous
+        # small prices instead of treating a wrong amount as affordable.
+        margin=15 if u-t<6 and ranks[0][0]>=45 else 10
+        if ranks[0][0]>63 or (i and ranks[1][0]-ranks[0][0]<margin):return
         text+=ranks[0][1]
     if text.startswith('$') and text[1]!='0':return int(text[1:])
 

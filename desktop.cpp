@@ -1,0 +1,290 @@
+#include "pilot.hpp"
+#include <windows.h>
+#include <dwmapi.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <thread>
+namespace wp {
+namespace {
+using Microsoft::WRL::ComPtr;
+HWND handle(const Window& w){return reinterpret_cast<HWND>(w.id);}
+Window identify(HWND h,bool exe=true){
+    if(!IsWindowVisible(h)||IsIconic(h)||GetAncestor(h,GA_ROOT)!=h)return {};
+    DWORD pid=0,cloak=0;GetWindowThreadProcessId(h,&pid);
+    if(!pid||(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloak,sizeof cloak))&&cloak))return {};
+    RECT r{};POINT pt{};
+    if(!GetClientRect(h,&r)||!ClientToScreen(h,&pt)||r.right<480||r.bottom<270)return {};
+    if(exe){
+        HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(!proc)return {};
+        wchar_t path[32768];DWORD size=32768;
+        bool ok=QueryFullProcessImageNameW(proc,0,path,&size);CloseHandle(proc);
+        if(!ok)return {};
+        auto name=std::filesystem::path(path).filename().wstring();
+        if(_wcsicmp(name.c_str(),L"RobloxPlayerBeta.exe")&&_wcsicmp(name.c_str(),L"RobloxPlayer.exe"))return {};
+    }
+    return {uintptr_t(h),pid,pt.x,pt.y,r.right,r.bottom};
+}
+bool visible(const Window& w){
+    for(int y:{1,w.h/4,w.h/2,3*w.h/4,w.h-2})for(int x:{1,w.w/4,w.w/2,3*w.w/4,w.w-2})
+        if(GetAncestor(WindowFromPoint({w.x+x,w.y+y}),GA_ROOT)!=handle(w))return false;
+    return true;
+}
+Mat gdi(const Window& w){
+    auto src=GetDC(nullptr);if(!src)return {};
+    auto dst=CreateCompatibleDC(src);
+    BITMAPINFO info{};auto& hdr=info.bmiHeader;
+    hdr.biSize=sizeof(hdr);hdr.biWidth=w.w;hdr.biHeight=-w.h;hdr.biPlanes=1;hdr.biBitCount=32;
+    void* bits=nullptr;
+    auto bmp=CreateDIBSection(src,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    Mat frame;
+    if(dst&&bmp&&bits){
+        auto old=SelectObject(dst,bmp);
+        if(BitBlt(dst,0,0,w.w,w.h,src,w.x,w.y,SRCCOPY|CAPTUREBLT)){
+            GdiFlush();frame=Mat(w.h,w.w,CV_8UC4,bits).clone();
+        }
+        SelectObject(dst,old);
+    }
+    if(bmp)DeleteObject(bmp);
+    if(dst)DeleteDC(dst);
+    ReleaseDC(nullptr,src);
+    return frame;
+}
+struct Dx{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IDXGIOutputDuplication> copy;
+    ComPtr<ID3D11Texture2D> staging;
+    RECT rect{};
+    int width=0,height=0;double retry=0;
+    bool init(HMONITOR monitor){
+        if(now()<retry)return false;
+        retry=now()+4;
+        if(!device&&FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&ctx)))return false;
+        ComPtr<IDXGIDevice> dx;ComPtr<IDXGIAdapter> adapter;
+        if(FAILED(device.As(&dx))||FAILED(dx->GetAdapter(&adapter)))return false;
+        for(UINT n=0;;n++){
+            ComPtr<IDXGIOutput> out;
+            if(FAILED(adapter->EnumOutputs(n,&out)))break;
+            DXGI_OUTPUT_DESC desc{};
+            if(FAILED(out->GetDesc(&desc))||desc.Monitor!=monitor||desc.Rotation!=DXGI_MODE_ROTATION_IDENTITY)continue;
+            ComPtr<IDXGIOutput1> output;
+            if(FAILED(out.As(&output))||FAILED(output->DuplicateOutput(device.Get(),&copy)))return false;
+            rect=desc.DesktopCoordinates;return true;
+        }
+        return false;
+    }
+    Mat read(const Window& w){
+        if(!copy&&!init(MonitorFromWindow(handle(w),MONITOR_DEFAULTTONEAREST)))return {};
+        if(w.x<rect.left||w.y<rect.top||w.x+w.w>rect.right||w.y+w.h>rect.bottom)return {};
+        DXGI_OUTDUPL_FRAME_INFO info{};ComPtr<IDXGIResource> res;
+        auto hr=copy->AcquireNextFrame(20,&info,&res);
+        if(hr==DXGI_ERROR_WAIT_TIMEOUT)return {};
+        if(FAILED(hr)){copy.Reset();return {};}
+        struct Release{IDXGIOutputDuplication* c;~Release(){c->ReleaseFrame();}}release{copy.Get()};
+        ComPtr<ID3D11Texture2D> source;
+        if(FAILED(res.As(&source))||info.LastPresentTime.QuadPart==0)return {};
+        if(!staging||width!=w.w||height!=w.h){
+            staging.Reset();
+            D3D11_TEXTURE2D_DESC t{};t.Width=w.w;t.Height=w.h;t.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+            t.ArraySize=t.MipLevels=t.SampleDesc.Count=1;t.Usage=D3D11_USAGE_STAGING;t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            if(FAILED(device->CreateTexture2D(&t,nullptr,&staging)))return {};
+            width=w.w;height=w.h;
+        }
+        UINT x=w.x-rect.left,y=w.y-rect.top;
+        D3D11_BOX area{x,y,0,x+w.w,y+w.h,1};
+        ctx->CopySubresourceRegion(staging.Get(),0,0,0,0,source.Get(),0,&area);
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if(FAILED(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&map)))return {};
+        Mat result=Mat(height,width,CV_8UC4,map.pData,map.RowPitch).clone();
+        ctx->Unmap(staging.Get(),0);
+        return result;
+    }
+};
+bool down(int k){return (GetAsyncKeyState(k)&0x8000)!=0;}
+bool mouse(DWORD flags,int dx=0,int dy=0,int wheel=0){
+    INPUT event{};event.type=INPUT_MOUSE;
+    event.mi.dx=dx;event.mi.dy=dy;event.mi.mouseData=DWORD(wheel);event.mi.dwFlags=flags;
+    return SendInput(1,&event,sizeof event)==1;
+}
+struct Button{
+    DWORD release=0;
+    Button(DWORD code,DWORD up){
+        if(!mouse(code))throw Lost("Windows отклонила ввод");
+        release=up;
+    }
+    void finish(){
+        if(!mouse(release))throw Lost("Windows не приняла отпускание кнопки");
+        release=0;
+    }
+    ~Button(){if(release&&!mouse(release))mouse(release);}
+};
+struct Native:IO{
+    HWND owner;
+    std::atomic<bool>& stop;
+    Window current{};
+    std::map<HMONITOR,Dx> sources;
+    std::optional<POINT> cursor;
+    string name="GDI";
+    Native(uintptr_t h,std::atomic<bool>& s):owner(HWND(h)),stop(s){
+        SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED);
+    }
+    ~Native(){SetThreadExecutionState(ES_CONTINUOUS);}
+    string backend()override{return name;}
+    void check(){
+        if(stop||down(VK_END))throw Stopped{};
+    }
+    void wait(int ms)override{
+        do{check();Sleep(std::min(ms,10));ms-=10;}while(ms>0);
+        check();
+    }
+    void idle(){
+        check();
+        // The global mini-HUD shortcut must not turn a click into Ctrl+click.
+        if(down(VK_CONTROL)||down(VK_MENU)){
+            double deadline=now()+.32;
+            while((down(VK_CONTROL)||down(VK_MENU))&&now()<deadline){
+                if(down(VK_CONTROL)&&down(VK_MENU)&&down('W'))deadline=now()+2;
+                wait(10);
+            }
+        }
+        for(int vk:{VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN})
+            if(down(vk))throw Lost("Обнаружен ручной ввод");
+        POINT pt{};
+        if(cursor&&!GetCursorPos(&pt))throw Lost("Windows не вернула положение мыши");
+        if(cursor&&(std::abs(cursor->x-pt.x)>9||std::abs(cursor->y-pt.y)>9))
+            throw Lost("Смещение курсора на "+std::to_string(pt.x-cursor->x)+", "+std::to_string(pt.y-cursor->y)+" пикс. Ввод остановлен");
+    }
+    void guard(const Window& w){
+        check();
+        if(GetForegroundWindow()!=handle(w)||identify(handle(w),false)!=w)throw Lost("Изменились фокус или границы окна");
+    }
+    void move(POINT p){
+        int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int width=GetSystemMetrics(SM_CXVIRTUALSCREEN),height=GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if(!mouse(MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK,
+          cvRound((p.x-x+.5)*65536/width),cvRound((p.y-y+.5)*65536/height)))throw Lost("Не удалось навести указатель");
+        cursor=p;wait(28);idle();
+    }
+    bool caption(const Window& w,POINT pt){
+        DWORD_PTR hit=0;
+        return WindowFromPoint(pt)==handle(w)&&SendMessageTimeoutW(handle(w),WM_NCHITTEST,0,
+           MAKELPARAM(pt.x,pt.y),SMTO_ABORTIFHUNG,65,&hit)&&hit==HTCAPTION;
+    }
+    void activate(const Window& w,bool titles)override{
+        idle();
+        auto h=handle(w);
+        if(identify(h)!=w)throw Lost("Окно закрыто, перемещено или свёрнуто");
+        if(GetForegroundWindow()!=owner&&GetForegroundWindow()!=h)throw Lost("Другое приложение получило фокус");
+        if(GetForegroundWindow()!=h){
+            SetForegroundWindow(h);
+            for(int i=0;i<8&&GetForegroundWindow()!=h;i++)wait(20);
+        }
+        if(GetForegroundWindow()==owner&&owner!=h&&titles){
+            for(double k:{.48,.29,.68,.16}){
+                POINT p{w.x+cvRound(k*w.w),w.y-13};
+                if(!caption(w,p))continue;
+                idle();move(p);idle();
+                if(GetForegroundWindow()!=owner||!caption(w,p)||identify(h)!=w)break;
+                {Button click(MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP);wait(24);}
+                wait(75);break;
+            }
+        }
+        guard(w);idle();
+        if(owner!=h)wait(72);
+        owner=h;current=w;
+    }
+    Mat grab(const Window& w,bool background)override{
+        check();
+        if(background){
+            if(identify(handle(w),false)!=w||!visible(w))return {};
+        }else{
+            guard(w);
+            if(!visible(w))throw Lost("Часть окна перекрыта или за краем экрана");
+        }
+        Mat image=sources[MonitorFromWindow(handle(w),MONITOR_DEFAULTTONEAREST)].read(w);
+        name="DXGI";
+        if(image.empty()){image=gdi(w);name="GDI";}
+        if(!background){
+            guard(w);
+            if(image.empty())throw Lost("Не удалось прочитать окно");
+        }
+        return image;
+    }
+    POINT target(P p){
+        return {current.x+cvRound(double(p.x)*current.w/320),current.y+cvRound(double(p.y)*current.h/180)};
+    }
+    void validate(POINT point){
+        idle();guard(current);
+        if(GetAncestor(WindowFromPoint(point),GA_ROOT)!=handle(current))throw Lost("Цель перекрыта другим окном");
+    }
+    void aim(P p)override{
+        if(p.x<1||p.x>319||p.y<1||p.y>179)throw Lost("Координата за полем");
+        auto point=target(p);validate(point);
+        // Give the game a local motion event near the destination, even after camera rotation.
+        POINT from{};
+        if(GetCursorPos(&from)&&(std::abs(from.x-point.x)>40||std::abs(from.y-point.y)>40)){
+            POINT approach{point.x+(point.x<current.x+current.w/2?4:-4),point.y};
+            validate(approach);move(approach);
+        }
+        move(point);validate(point);
+    }
+    void press(P p)override{
+        auto point=target(p);POINT actual{};
+        if(!GetCursorPos(&actual)||actual.x!=point.x||actual.y!=point.y)aim(p);
+        else wait(22);
+        validate(point);
+        if(!GetCursorPos(&actual)||std::abs(actual.x-point.x)>2||std::abs(actual.y-point.y)>2)throw Lost("Наведение прервано");
+        validate(actual);
+        {
+            Button click(MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_LEFTUP);
+            int hold=p.y>=140||p==P(253,127)||p==P(308,53)?110:85;
+            for(int ms:{hold/2,hold-hold/2}){
+                wait(ms);guard(current);
+                if(!GetCursorPos(&actual)||std::abs(actual.x-point.x)>3||std::abs(actual.y-point.y)>3)
+                    throw Lost("Курсор сместился во время клика. Проверьте Shift Lock и захват мыши в игре");
+            }
+            click.finish();
+        }
+        wait(30);
+        validate(point);
+    }
+    void view(int dx,int dy,int wheel)override{
+        P q(160,77);aim(q);POINT start=target(q);
+        for(int n=0;n<std::abs(wheel);n++){
+            validate(start);
+            if(!mouse(MOUSEEVENTF_WHEEL,0,0,wheel<0?-120:120))throw Lost("Прокрутка недоступна");
+            wait(40);
+        }
+        if(dx||dy){
+            validate(start);
+            {Button turn(MOUSEEVENTF_RIGHTDOWN,MOUSEEVENTF_RIGHTUP);
+             wait(36);
+             for(int i=0;i<8;i++){
+                 guard(current);
+                 POINT p{};
+                 if(!GetCursorPos(&p)||std::abs(p.x-start.x)>std::abs(dx)*2+35||
+                    std::abs(p.y-start.y)>std::abs(dy)*2+35||down(VK_LBUTTON))throw Lost("Поворот прерван");
+                 if(!mouse(MOUSEEVENTF_MOVE,dx*(i+1)/8-dx*i/8,dy*(i+1)/8-dy*i/8))throw Lost("Windows отклонила поворот");
+                 wait(12);
+             }}
+            cursor.reset();wait(50);aim(q);
+        }
+        wait(80);guard(current);
+    }
+};
+}
+vector<Window> enumerate(){
+    vector<Window> windows;
+    EnumWindows([](HWND h,LPARAM p)->BOOL{
+        auto w=identify(h);
+        if(w.id)reinterpret_cast<vector<Window>*>(p)->push_back(w);
+        return TRUE;
+    },LPARAM(&windows));
+    std::sort(windows.begin(),windows.end(),[](auto a,auto b){return std::tie(a.x,a.y,a.pid)<std::tie(b.x,b.y,b.pid);});
+    return windows;
+}
+std::unique_ptr<IO> desktop(uintptr_t owner,std::atomic<bool>& stop){return std::make_unique<Native>(owner,stop);}
+}

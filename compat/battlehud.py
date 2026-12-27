@@ -100,13 +100,42 @@ def price(data,width,height):
         digits+=ch
     return int(digits) or None
 
-def upgrade_price(cap):
+def button_crop(cap):
     if not hasattr(cap,'region') or not hasattr(cap,'target'):return None
     w,h=cap.target.size
     left,top=round(w*244/320),round(h*121/180)
     width,height=round(w*18/320),round(h*12/180)
     if width>320 or height>180:return None
-    return price(cap.region(left,top,width,height),width,height)
+    return cap.region(left,top,width,height),width,height
+
+def upgrade_price(cap):
+    crop=button_crop(cap)
+    if crop:return price(*crop)
+
+def price_ink(data,width,height):
+    """Match the taller dollar sign and a separate row of green figures."""
+    pts={(k%width,k//width) for k in range(width*height)
+         if data[4*k+1]>114 and data[4*k+1]>2*max(data[4*k],data[4*k+2])}
+    groups=p._segments(x for x,y in pts)
+    if not 3<=len(groups)<=8:return
+    heights=[]
+    for group in groups:
+        ys=[y for x,y in pts if x in group]
+        heights.append(max(ys)-min(ys)+1)
+    h=max(heights[1:])
+    if not (5<=h<height*.65 and 1.1*h<=heights[0]<=2*h and min(heights[1:])>=.73*h):return
+    if groups[1][0]-groups[0][-1]<h*.4:return
+    return p.ink_box(pts)
+
+
+def offer(cap,frame,key):
+    panel=p.side_panel(frame,key)
+    if not panel or panel[1].bit_count()<12:return
+    crop=button_crop(cap)
+    if not crop:return
+    ink=price_ink(*crop)
+    if ink:return panel[:2],ink,price(*crop)
+
 
 def allow_upgrade(game):
     import winpilot as w

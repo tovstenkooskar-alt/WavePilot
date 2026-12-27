@@ -182,6 +182,68 @@ def _amount(cols,width,height):
     return int(tokens)
 
 
+def aligned_amount(raw,width,height):
+    """Fixed character pitch separates touching digits on smaller windows."""
+    if len(raw)!=4*width*height:return
+    # Use the dollar ink hue to avoid picking up the health bar and scenery.
+    ink={}
+    for y in range(round(height*.16),height):
+        for x in range(width):
+            i=(width*y+x)*4
+            b,g,r=raw[i:i+3]
+            if g>=109 and r<g*.23 and abs(b-g*.25)<max(30,g*.26):
+                ink.setdefault(x,set()).add(y)
+    answers=set()
+    for x in sorted(ink):
+        if x>=width*.48:break
+        if x-1 in ink or x<2:continue
+        far=width-1-x
+        pad=max(2,round(height*.04))
+        cols=[u for u in ink if x<=u<=far+pad]
+        right=max(cols)
+        if abs(right-far)>pad:continue
+        span=right+1-x
+        for n in (2,3,4,6,7,8):
+            pitch=span/n
+            if not max(7,height*.205)<=pitch<=height*.43:continue
+            runs=[]
+            for u in sorted(cols):
+                if u-1 not in ink:runs.append(set())
+                runs[-1].update((u,y) for y in ink[u])
+            if len(runs)>n:continue
+            groups=runs
+            if len(runs)<n:
+                groups=[set() for _ in range(n)]
+                for u in cols:
+                    j=int((u-x+.5)/pitch)
+                    groups[j].update((u,y) for y in ink[u])
+            if not all(groups):continue
+            l,r,t,b=_glyph_box(groups[0])
+            h=b+1-t
+            if not (.73*pitch<=h<=1.17*pitch and .64*pitch<=r+1-l
+                    and .32*height<=(t+b)/2<=.75*height):continue
+            digits=''
+            for j,group in enumerate(groups):
+                left,end,top,bottom=_glyph_box(group)
+                comma=n>=6 and j==n-4
+                if comma:
+                    if (top<t+.46*h or bottom<b-1 or bottom>b+.36*h
+                            or not .22*h<=end-left+1<=.78*h or not .27*h<=bottom-top+1<=.69*h):break
+                    continue
+                elif abs(top-t)>max(1,h*.21) or abs(bottom-b)>max(1,h*.21):break
+                mask=_glyph_mask(group)
+                chars='$' if j==0 else '0123456789'
+                ranks=sorted((min((mask^ref).bit_count() for ref in _RESPONSIVE_DIGITS[c]),c) for c in chars)
+                error,ch=ranks[0]
+                if error>(52 if h<=10 else 47):break
+                if len(ranks)>1 and ranks[1][0]-error<14:break
+                if ch.isdigit():digits+=ch
+            else:
+                if digits and (digits[0]!='0' or len(digits)==1):answers.add(int(digits))
+    if len(answers)==1:return answers.pop()
+
+
+
 def panel_level(panel,price):
     title=mask(panel,240,range(2,231,2),range(17,41,2),lambda b,g,r:min(b,g,r)>140)
     if (title^NAME).bit_count()>118:

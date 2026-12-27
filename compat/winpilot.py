@@ -498,7 +498,7 @@ def balance(grab):
     if not hasattr(capture,'region') or not hasattr(capture,'target'):
         return None
     width,height=capture.target.size
-    if width<960 or height<600:
+    if width<900 or height<500:
         return None
     import night
     # The generic recorder is not fixed to Night 1's 1920×1080 HUD.
@@ -510,6 +510,10 @@ def balance(grab):
     amount=night.money_responsive(raw,badge_w,badge_h)
     if amount is None:
         amount=night.hud_amount(raw,badge_w,badge_h)
+    if amount is None:
+        bw,bh=min(320,round(width*.128)),min(180,round(height*.077))
+        retry=capture.region((width-bw)//2,round(height*.155),bw,bh)
+        amount=night.aligned_amount(retry,bw,bh)
     if amount is not None or (width,height)!=(1920,1080):
         return amount
     return night.money(capture.region(width//2-150,195,300,55))

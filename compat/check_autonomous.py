@@ -93,4 +93,32 @@ def run():
         for _ in range(6):game.cycle()
         assert len(calls)==1 and not t.clicked
         print('OK: survey before balance, camera recovery only before deployment')
+    t=Arena()
+    game=a.Game(t,t,t,lambda *a:None,80,False,True,None)
+    game.cards=dict(t.cards)
+    game.next_scan=500
+    game.surveyed=game.speed_done=True
+    game.layout=a.d.lanes(t.grab())
+    game.plan(134,t.grab())
+    i=game.current
+    game.units[0]=(90,70)
+    game.stalled_since[134]=0
+    game.pending=(i,t.grab())
+    game.ring=True
+    game.exit_gate,game.exit_direction=(70,60),(1,0)
+    upgrades=[]
+    game.extras=lambda cash,all_full:upgrades.append((cash,all_full))
+    with substitute(w,clock=lambda:t.t,balance=lambda grab:t.cash,stop_key=lambda:False):
+        t.t=16
+        assert not game.redirect(i,134,t.grab()) and game.wide
+        t.t=61
+        game.receipt=(1,)
+        assert not game.redirect(i,134,t.grab()) and game.pending
+        game.receipt=None
+        game.card_control=lambda card:type('Control',(),{'state':lambda self,f:'unknown'})()
+        game.cycle()
+        assert not game.pending and game.current is None
+        game.cycle()
+        assert upgrades==[(1500,True)] and not t.clicked
+        print('OK: timed expansion, unresolved debit guard and upgrade diversion')
 if __name__=='__main__':run()

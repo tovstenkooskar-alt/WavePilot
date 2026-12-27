@@ -50,7 +50,7 @@ def shortcuts(gui):
     states=set()
     events=[]
     app=SimpleNamespace(last={k:False for k in (w.F6,w.F7,w.END)},mini_key=False,
-                        busy=False,action=None,profile=True,night=False,
+                        busy=False,action=None,profile=True,night=False,window_panel=None,
                         halt=threading.Event(),finish=threading.Event(),
                         status=lambda msg:None,start=events.append,
                         toggle_mini=lambda:events.append('mini'))
@@ -73,7 +73,7 @@ def shortcuts(gui):
         keys()
         keys(w.F7)
         app.busy=True
-        for action in (None,'angles','night','run','rec'):
+        for action in (None,'angles','night','run','multi','rec'):
             app.action=action
             app.halt.clear()
             app.finish.clear()
