@@ -1,9 +1,13 @@
+#include "observation.hpp"
 #include "pilot.hpp"
 #include "stability.hpp"
 #include "geometry.hpp"
 #include <fstream>
 namespace wp {
 int selfTest(const std::filesystem::path& data){
+    if(gridFor(3,2560,1400,16,39).columns!=3||gridFor(4,2560,1400,16,39).columns!=3||
+       gridFor(4,3840,2100,16,39).columns!=4||gridFor(7,2560,1400,16,39).columns||
+       gridFor(6,2560,1400,16,39).height!=600)return 221;
     int sessions=testSessions(data);
     if(sessions)return 10+sessions;
     Mat blank(180,320,CV_8UC4,cv::Scalar(88,95,115,255));
@@ -30,6 +34,16 @@ int selfTest(const std::filesystem::path& data){
     ghost(Rect(q.x-2,q.y-7,5,8)).setTo(red);
     if(preview(field,ghost,q))return 26;
     if(data.empty())return 0;
+    for(auto file:{"fight456-2.raw","fight456-807.raw","fight456-1611.raw"}){
+        if(!std::filesystem::exists(data/file))continue;
+        std::ifstream in(data/file,std::ios::binary);
+        Mat battle(599,800,CV_8UC4);
+        if(!in.read((char*)battle.data,battle.total()*4))return 222;
+        if(balance(battle)!=500)return 223;
+        auto hand=cards(battle);
+        if(hand.size()!=1||hand[0].cost!=300||std::abs(hand[0].x-114)>1)return 224;
+        if(!board(battle)||speed(battle)!=1)return 225;
+    }
     auto frame=[&](string name){
         auto f=raw(data/(name+".raw"));if(f.empty())throw Lost("Не найден кадр "+name);
         return f;
@@ -153,11 +167,34 @@ int selfTest(const std::filesystem::path& data){
     for(auto name:{"loss264","loss270-1280"}){
         auto end=outcome(frame(name));if(end.state!=Outcome::loss||end.yes!=P(136,150))return 36;
     }
+    {
+        Mat small,window(600,800,CV_8UC4,cv::Scalar::all(0));
+        cv::resize(frame("loss270-1280"),small,{800,450},0,0,cv::INTER_AREA);
+        small.copyTo(window(Rect(0,75,800,450)));
+        auto end=outcome(window);
+        if(end.state!=Outcome::loss||end.yes.x!=136||std::abs(end.yes.y-135)>1)return 243;
+    }
+    {
+        auto localized=frame("loss270-1280").clone();
+        localized(Rect(505,119,270,43)).setTo(cv::Scalar::all(0));
+        for(int x=524;x<756;x+=16)localized(Rect(x,130,9,23)).setTo(cv::Scalar(0,0,255,255));
+        if(outcome(localized).yes!=P(136,150))return 211;
+        localized(Rect(445,250,390,220)).setTo(cv::Scalar::all(0));
+        if(outcome(localized).yes.x)return 212;
+    }
     auto shifted=frame("loss270-1280").clone();
     shifted(Rect(484,482,314,58)).setTo(cv::Scalar::all(0));
     if(outcome(shifted).yes!=P(136,150))return 58;
     shifted(Rect(505,585,75,30)).setTo(cv::Scalar::all(0));
     if(outcome(shifted).yes.x)return 59;
+    for(auto name:{"menu452-1","menu452-807","menu452-1617"}){
+        if(!std::filesystem::exists(data/(string(name)+".raw")))continue;
+        std::ifstream input(data/(string(name)+".raw"),std::ios::binary);
+        Mat tiled(599,800,CV_8UC4);
+        if(!input.read((char*)tiled.data,tiled.total()*4))return 206;
+        auto choice=menu(tiled,1,1);
+        if(choice.x!=149||std::abs(choice.y-76)>1)return 207;
+    }
     if(!menu(frame("pick5"),1,4).x||!menu(frame("pick10.8"),1,4).x)return 37;
     return 0;
 }

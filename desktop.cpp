@@ -123,6 +123,16 @@ struct Button{
 };
 struct Native:IO{
     HWND owner;
+    vector<Window> selected;
+    void selectClients(const vector<Job>& jobs)override{
+        selected.clear();
+        for(auto& j:jobs)selected.push_back(j.window);
+    }
+    bool selectedClient(HWND h)const{
+        return h&&std::any_of(selected.begin(),selected.end(),[&](const Window& w){
+            return handle(w)==h&&identify(h,false)==w;
+        });
+    }
     std::atomic<bool>& stop;
     Window current{};
     std::map<HMONITOR,Dx> sources;
@@ -159,7 +169,13 @@ struct Native:IO{
     }
     void guard(const Window& w){
         check();
-        if(GetForegroundWindow()!=handle(w)||identify(handle(w),false)!=w)throw Lost("Изменились фокус или границы окна");
+        HWND active=GetForegroundWindow();
+        if(active!=handle(w)){
+            if(active==owner||selectedClient(active))
+                throw WindowUnavailable("Фокус перешёл на другое выбранное окно");
+            throw Lost("Другое приложение получило фокус");
+        }
+        if(identify(handle(w),false)!=w)throw WindowUnavailable("Изменились границы окна");
     }
     void move(POINT p){
         int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -178,10 +194,15 @@ struct Native:IO{
         return !GetWindowThreadProcessId(handle(w),&pid)||pid!=w.pid;
     }
     void activate(const Window& w,bool titles)override{
+        releases.erase(w.id);
         idle();
         auto h=handle(w);
-        if(identify(h)!=w)throw Lost("Окно закрыто, перемещено или свёрнуто");
-        if(GetForegroundWindow()!=owner&&GetForegroundWindow()!=h)throw Lost("Другое приложение получило фокус");
+        if(identify(h)!=w)throw WindowUnavailable("Окно закрыто, перемещено или свёрнуто");
+        auto active=GetForegroundWindow();
+        if(active!=owner&&active!=h){
+            if(!selectedClient(active))throw Lost("Другое приложение получило фокус");
+            owner=active;
+        }
         if(GetForegroundWindow()!=h){
             SetForegroundWindow(h);
             for(int i=0;i<8&&GetForegroundWindow()!=h;i++)wait(20);
@@ -197,8 +218,38 @@ struct Native:IO{
             }
         }
         guard(w);idle();
-        if(owner!=h)wait(72);
+        if(owner!=h){wait(selected.size()>1?78:130);guard(w);idle();}
         owner=h;current=w;
+    }
+    // Only the owner thread starts a press. Release jobs are independent of
+    // foreground input and never touch Native state or move the system cursor.
+    std::map<uintptr_t,std::jthread> releases;
+    bool backgroundMenu(const Window& w,P q)override{
+        bool ballot=q.y==90&&std::abs(q.x-160)>=24&&std::abs(q.x-160)<=82;
+        bool chooser=(q.x==149||q.x==167||q.x==232)&&q.y>=45&&q.y<=140;
+        return (ballot||chooser)&&postClick(w,q);
+    }
+    bool postClick(const Window& w,P q){
+        releases.erase(w.id);
+        idle();
+        auto h=handle(w);
+        if(h==GetForegroundWindow()||GetForegroundWindow()!=owner||identify(h)!=w||!visible(w))return false;
+        LPARAM pos=MAKELPARAM(cvRound(q.x*w.w/320.),cvRound(q.y*w.h/180.));
+        if(!PostMessageW(h,WM_MOUSEMOVE,0,pos)||!PostMessageW(h,WM_LBUTTONDOWN,MK_LBUTTON,pos))return false;
+        // Always release the logical button even if End is pressed meanwhile.
+        auto release=[h,pos,pid=w.pid]{
+            DWORD actual=0;
+            if(GetWindowThreadProcessId(h,&actual)&&actual==pid)
+                PostMessageW(h,WM_LBUTTONUP,0,pos);
+        };
+        try{
+            releases.try_emplace(w.id,[release]{Sleep(55);release();});
+        }catch(...){release();throw;}
+        return true;
+    }
+    Mat snapshot(const Window& w)const override{
+        if(identify(handle(w),false)!=w||!visible(w))return {};
+        return gdi(w);
     }
     Mat grab(const Window& w,bool background)override{
         check();
@@ -206,14 +257,14 @@ struct Native:IO{
             if(identify(handle(w),false)!=w||!visible(w))return {};
         }else{
             guard(w);
-            if(!visible(w))throw Lost("Часть окна перекрыта или за краем экрана");
+            if(!visible(w))throw WindowUnavailable("Часть окна перекрыта или за краем экрана");
         }
         Mat image=sources[MonitorFromWindow(handle(w),MONITOR_DEFAULTTONEAREST)].read(w);
         name="DXGI";
         if(image.empty()){image=gdi(w);name="GDI";}
         if(!background){
             guard(w);
-            if(image.empty())throw Lost("Не удалось прочитать окно");
+            if(image.empty())throw WindowUnavailable("Не удалось прочитать окно");
         }
         return image;
     }
@@ -222,7 +273,7 @@ struct Native:IO{
     }
     void validate(POINT point){
         idle();guard(current);
-        if(GetAncestor(WindowFromPoint(point),GA_ROOT)!=handle(current))throw Lost("Цель перекрыта другим окном");
+        if(GetAncestor(WindowFromPoint(point),GA_ROOT)!=handle(current))throw WindowUnavailable("Цель перекрыта другим окном");
     }
     void aim(P p)override{
         if(p.x<1||p.x>319||p.y<1||p.y>179)throw Lost("Координата за полем");
@@ -280,6 +331,41 @@ struct Native:IO{
     }
 };
 }
+void tileWindows(vector<Job>& jobs){
+    MONITORINFO m{};m.cbSize=sizeof(m);
+    if(!GetMonitorInfoW(MonitorFromWindow(handle(jobs.front().window),MONITOR_DEFAULTTONEAREST),&m))
+        throw Lost("Не определена рабочая область");
+    auto area=m.rcWork;
+    int bx=0,by=0;
+    for(auto& j:jobs){
+        auto h=handle(j.window);auto w=identify(h);
+        if(!w.id||w.pid!=j.window.pid||!(GetWindowLongPtrW(h,GWL_STYLE)&WS_CAPTION))
+            throw Lost("Для сетки нужны открытые окна Roblox в оконном режиме");
+        if(IsZoomed(h)){ShowWindow(h,SW_RESTORE);w=identify(h);}
+        RECT r{};
+        if(!w.id||!GetWindowRect(h,&r))throw Lost("Не удалось измерить рамку Roblox");
+        bx=std::max(bx,int(r.right-r.left)-w.w);
+        by=std::max(by,int(r.bottom-r.top)-w.h);
+    }
+    auto g=gridFor(int(jobs.size()),area.right-area.left,area.bottom-area.top,bx,by);
+    if(!g.columns)throw Lost("Не хватает места для сетки от 800 × 450 · выберите меньше окон");
+    for(int i=0;i<int(jobs.size());++i){
+        auto h=handle(jobs[i].window);
+        auto w=identify(h);RECT r{};
+        if(!w.id||w.pid!=jobs[i].window.pid||!GetWindowRect(h,&r)||
+           !SetWindowPos(h,HWND_TOP,area.left+i%g.columns*(g.width+bx),area.top+i/g.columns*(g.height+by),
+                         g.width+r.right-r.left-w.w,g.height+r.bottom-r.top-w.h,SWP_NOACTIVATE|SWP_NOOWNERZORDER))
+            throw Lost("Не удалось разместить окно Roblox");
+    }
+    Sleep(250);
+    for(auto& j:jobs){
+        auto w=identify(handle(j.window));
+        if(!w.id||w.pid!=j.window.pid||std::abs(w.w-g.width)>2||std::abs(w.h-g.height)>2||
+           w.x<area.left||w.y<area.top||w.x+w.w>area.right||w.y+w.h>area.bottom||!visible(w))
+            throw Lost("Roblox изменил размер или перекрыт · обновите окна и проверьте сетку");
+        j.window=w;
+    }
+}
 vector<Window> enumerate(){
     vector<Window> windows;
     EnumWindows([](HWND h,LPARAM p)->BOOL{
@@ -287,7 +373,7 @@ vector<Window> enumerate(){
         if(w.id)reinterpret_cast<vector<Window>*>(p)->push_back(w);
         return TRUE;
     },LPARAM(&windows));
-    std::sort(windows.begin(),windows.end(),[](auto a,auto b){return std::tie(a.x,a.y,a.pid)<std::tie(b.x,b.y,b.pid);});
+    std::sort(windows.begin(),windows.end(),[](auto a,auto b){return std::tie(a.y,a.x,a.pid)<std::tie(b.y,b.x,b.pid);});
     return windows;
 }
 std::unique_ptr<IO> desktop(uintptr_t owner,std::atomic<bool>& stop){return std::make_unique<Native>(owner,stop);}

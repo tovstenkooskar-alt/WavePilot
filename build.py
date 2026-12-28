@@ -2,7 +2,7 @@ from pathlib import Path
 import subprocess as sp, shutil, os, re, sys, concurrent.futures
 root=Path(__file__).resolve().parent
 os.chdir(root)
-obj,out,sdk=[root.parent/f for f in ('wpobj451','wpbuild451','wpdeps')]
+obj,out,sdk=[root.parent/f for f in ('wpobj463','wpbuild463','wpdeps')]
 lib=sdk/'ucrt64'
 for folder in [obj,out,out/'platforms']:folder.mkdir(exist_ok=True,parents=True)
 qt=lib/'include/qt6'
@@ -11,7 +11,7 @@ for path in [lib/'include/opencv5',qt,qt/'QtWidgets',qt/'QtCore',qt/'QtGui',sdk/
 def run(args):sp.run(list(map(str,args)),check=True)
 def compile(src):
     dst=obj/src.with_suffix('.o')
-    if not dst.exists() or any(f.stat().st_mtime>dst.stat().st_mtime for f in [src,*root.glob('*.hpp'),Path(__file__)]):
+    if not dst.exists() or any(f.stat().st_mtime>dst.stat().st_mtime for f in [src,*root.glob('*.hpp'),*root.glob('*.inc'),Path(__file__)]):
         print('Compiling',src,flush=True)
         run(['g++',*flags,'-c',src,'-o',dst])
     return dst

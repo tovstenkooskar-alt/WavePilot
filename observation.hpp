@@ -9,7 +9,11 @@ inline bool board(const Mat& f){
         line+=peak(m.at<B>(19,x))<65||peak(m.at<B>(29,x))<65;
         bar+=peak(c)<32||(c[1]>127&&c[1]>c[2]&&c[1]>c[0])||low(c)>157;
     }
-    return (line>77&&bar>81)||(!cards(f).empty()&&balance(f)>=0);
+    if(line>77&&bar>81)return true;
+    // A card can dim or vanish temporarily during a purchase. The health
+    // bar in 4:3 is below the 16:9 sampling line.
+    if(f.rows>f.cols*.63&&healthPercent(f)>0)return true;
+    return !cards(f).empty()&&balance(f)>=0;
 }
 inline bool hasCard(const Mat& f,Card c){
     for(auto a:cards(f))if(std::abs(a.x-c.x)<=2&&a.cost==c.cost)return true;
@@ -53,6 +57,11 @@ inline bool verified(Hint a,Hint b,Counter first,Counter second){
     return first.limit>0&&first.count>=0&&first==second&&
         (a==Hint::model||positive(a))&&(b==Hint::model||positive(b));
 }
+inline bool crossAt(const Mat& f,P center){
+    auto m=scaled(f);int n=0;
+    for(int y=-4;y<=4;y++)for(int x=-4;x<=4;x++)n+=low(m.at<B>(center+P(x,y)))>155;
+    return n>=5;
+}
 inline bool cross(const Mat& f){
     Mat m=scaled(f);int n=0;
     for(int x=304;x<=312;x++)for(int y=49;y<=57;y++)n+=low(m.at<B>(y,x))>155;
@@ -71,7 +80,8 @@ inline bool different(const Panel& old,const Panel& p){
 }
 // Backup for clipped or antialiased prices. Require a framed green button,
  // the currency gap, several digit strokes, and a stable unit panel.
-inline bool priceLayout(const Mat& f,const Panel& p){
+inline bool priceLayout(const Mat& frame,const Panel& p){
+    Mat f=panelArea(frame,p);
     if(!p.open||p.maximum||p.name.empty()||cv::countNonZero(p.name)<12)return false;
     auto m=scaled(f,960,540);
     int bars=0;

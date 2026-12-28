@@ -86,6 +86,8 @@ struct Tutor::Data{
     bool writable=false;
     struct Value{double sum=0;int n=0;};
     std::array<Value,128> value{};
+    struct Opening {std::array<Value,2> result{};int assigned=0;};
+    std::map<string,Opening> openings;
     Data(const std::filesystem::path& path,Logger l):log(l){
         if(path.empty())return;
         folder=QString::fromStdWString((path/"Sites-v1").wstring());
@@ -97,6 +99,13 @@ struct Tutor::Data{
             int k,n;double sum;
             while(input>>k>>n>>sum)if(k>=0&&k<128&&n>0&&n<=200&&std::isfinite(sum)&&std::abs(sum)<=n)
                 value[k]={sum,n};
+        }
+        QFile book(folder+"/openings-v1.txt");
+        if(book.open(QIODevice::ReadOnly)&&book.size()<65536){
+            std::istringstream input(book.readAll().toStdString());
+            string k;int arm,n;double sum;
+            while(input>>k>>arm>>n>>sum)if(k.size()<96&&arm>=0&&arm<2&&n>0&&n<=200&&
+                std::isfinite(sum)&&sum>=0&&sum<=n)openings[k].result[arm]={sum,n};
         }
         QFile weights(folder+"/model.bin");
         bool local=false;
@@ -172,8 +181,41 @@ double Tutor::bonus(bool infinite,int key)const{
     auto v=d->value[key+64*int(infinite)];
     return v.n<2?0.:.19*v.sum/(v.n+4.);
 }
+// Two choices at the same decision point. Only completed, confirmed
+// choices receive credit. Untried choices are split across concurrent clients.
+int Tutor::opening(const string& key){
+    if(!d->writable||key.empty())return -1;
+    auto& o=d->openings[key];
+    auto& v=o.result;
+    int serial=o.assigned++;
+    if(v[0].n<2||v[1].n<2){
+        if(v[0].n>=2)return 1;
+        if(v[1].n>=2)return 0;
+        return (serial+v[0].n+v[1].n)%2;
+    }
+    auto score=[&](int i){
+        return v[i].sum/v[i].n+.28*std::sqrt(std::log(1.+v[0].n+v[1].n)/v[i].n);
+    };
+    return score(1)>score(0);
+}
 void Tutor::finish(const MatchTrace& match,bool infinite,bool win,double end){
     if(!d->writable||!match.start||match.points.empty())return;
+    if(match.executed>=0&&match.executed<2&&!match.openingKey.empty()&&end-match.start>=12){
+        auto& v=d->openings[match.openingKey].result[match.executed];
+        if(v.n>=200){v.sum*=.5;v.n=100;}
+        double duration=std::clamp((end-match.start)/(infinite?600.:240.),0.,1.);
+        double reward=win?1.:match.progress(duration,infinite)*(infinite?1.:.35);
+        v.sum+=reward;++v.n;
+        std::ostringstream text;
+        for(auto& [key,entry]:d->openings)for(int i=0;i<2;i++){
+            auto r=entry.result[i];if(r.n)text<<key<<" "<<i<<" "<<r.n<<" "<<r.sum<<"\n";
+        }
+        QSaveFile out(d->folder+"/openings-v1.txt");
+        auto bytes=text.str();
+        if(!out.open(QIODevice::WriteOnly)||out.write(bytes.data(),bytes.size())!=qint64(bytes.size())||!out.commit())
+            d->log(0,"Не удалось записать опыт начала матча");
+        else d->log(0,"Старт "+match.openingKey+(match.executed?" · улучшение":" · ещё юнит")+" · матчей "+std::to_string(v.n));
+    }
     std::array<double,64> sums{};std::array<int,64> counts{};
     for(auto& site:match.points){
         double age=end-site.time;
@@ -181,7 +223,7 @@ void Tutor::finish(const MatchTrace& match,bool infinite,bool win,double end){
         double duration=std::min(1.,(end-match.start)/(infinite?600.:360.));
         double survival=std::min(1.,age/180.);
         double hp=(site.hp>0&&match.hp>0)?1.-2.*std::clamp((site.hp-match.hp)/100.,0.,1.):0.;
-        double reward=.35*(win?1.:-1.)+.25*(2*duration-1)+.20*(2*survival-1)+.20*hp;
+        double reward=.35*(win?1.:-1.)+.25*(2*match.progress(duration,infinite)-1)+.20*(2*survival-1)+.20*hp;
         // Use the short-term team outcome too. Late waves should not erase a good opening.
         if(site.hp>0&&site.earlyHp>0&&site.lateHp>0){
             auto defense=[](int start,int end){return 1.-2.*std::clamp((start-end)/40.,0.,1.);};
@@ -296,7 +338,11 @@ int Tutor::check(int windows){
     match.observe(5,7);
     t.finish(match,false,false,32);t.finish(match,false,false,32);
     if(t.bonus(false,3)>=0)return 137;
+    if(t.opening("1.1-300")!=0||t.opening("1.1-300")!=1)return 143;
+    match.openingKey="1.1-300";
+    for(int k:{0,1,0,1}){match.executed=k;t.finish(match,false,k==1,60);}
     Tutor loaded(dir,silent);
+    if(loaded.opening("1.1-300")!=1||loaded.opening("1.2-300")!=0)return 144;
     if(loaded.bonus(true,3)<=0||loaded.bonus(false,3)>=0)return 138;
     if(loaded.d->rows.size()!=120)return 102;
     if(t.d->net.w!=loaded.d->net.w||t.d->net.w==Net{}.w)return 103;

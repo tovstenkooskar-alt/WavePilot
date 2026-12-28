@@ -30,6 +30,38 @@ inline bool anchoredPreview(const Plan& base,const Plan& live,const Mat& before,
     return lamps>=3&&lit>=3&&lit*5>=lamps*3&&hole>=20&&shade*4>=hole*3&&
            road>=140&&aligned*100>=road*68&&local>=38&&nearby*2>=local;
 }
+// A range dome can erase the road mask. Compare stationary edges in
+// both preview frames against the clean frame, independent of lane color.
+inline bool previewStill(const Mat& before,const Mat& a,const Mat& b,P site){
+    if(before.empty()||before.size()!=a.size()||a.size()!=b.size())return false;
+    auto ref=scaled(before),one=scaled(a),two=scaled(b);
+    int total=0,matched=0,sectors=0,columns=0;
+    for(int col=0;col<6;col++){
+        bool found=false;
+        for(int row=0;row<3;row++){
+            int edges=0,hits=0;
+            for(int y=42+row*32;y<74+row*32;y++)for(int x=12+col*49;x<61+col*49;x++){
+                if((y<55&&x>60&&x<260)||(x>137&&x<183&&y>76)||
+                   (std::abs(x-site.x)<16&&std::abs(y-site.y)<23))continue;
+                P pt(x,y);
+                auto delta=[&](const Mat& m,P step){
+                    return int(peak(m.at<B>(pt)))-int(peak(m.at<B>(pt+step)));
+                };
+                P step=std::abs(delta(ref,{2,0}))>std::abs(delta(ref,{0,2}))?P(2,0):P(0,2);
+                int contrast=delta(ref,step);
+                if(std::abs(contrast)<18)continue;
+                auto agrees=[&](const Mat& m){
+                    return std::abs(delta(m,step)-contrast)<=std::abs(contrast)*.48+4;
+                };
+                edges++;hits+=agrees(one)&&agrees(two);
+            }
+            total+=edges;matched+=hits;
+            if(edges>=12&&hits*2>=edges){sectors++;found=true;}
+        }
+        columns+=found;
+    }
+    return total>=120&&matched*100>=total*55&&sectors>=4&&columns>=3;
+}
 struct PurchaseProof{
     Card card;
     P site;

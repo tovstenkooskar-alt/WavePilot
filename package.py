@@ -1,11 +1,11 @@
-"""Assemble a separate per-user 4.5.1 installer and check the extracted files."""
+"""Assemble a separate per-user 4.6.3 installer and check the extracted files."""
 from pathlib import Path
 import os, shutil, subprocess as sp, sys, zipfile, hashlib, tempfile, json
 root=Path(__file__).resolve().parent
 os.chdir(root)
-app=root.parent/'wpbuild451'
+app=root.parent/'wpbuild463'
 sdk=root.parent/'wpdeps'
-release=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root.parent/'dist'/'WavePilot-4.5.1'
+release=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root.parent/'dist'/'WavePilot-4.6.3'
 release.mkdir(exist_ok=True,parents=True)
 if not (app/'WavePilot.exe').exists():
     sp.run([sys.executable,'build.py'],check=True)
@@ -30,17 +30,17 @@ def check(exe,*args):
     env['PATH']=env['WINDIR']+r'\System32;'+env['WINDIR']
     for k in ['PYTHONHOME','PYTHONPATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM']:env.pop(k,None)
     sp.run([str(exe),*args],cwd=exe.parent,check=True,timeout=45,env=env)
-archive=release/'WavePilot-4.5.1-Portable.zip'
+archive=release/'WavePilot-4.6.3-Portable.zip'
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
     for f in sorted(app.rglob('*')):
         if f.is_file() and '__pycache__' not in f.parts:z.write(f,f.relative_to(app).as_posix())
-setup=release/'WavePilot-4.5.1-Setup.exe'
+setup=release/'WavePilot-4.6.3-Setup.exe'
 compiler=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 sp.run([str(compiler),'/nologo','/target:winexe','/optimize+','/platform:anycpu','/codepage:65001',
         '/win32icon:compat/wave.ico','/r:System.Windows.Forms.dll','/r:Microsoft.CSharp.dll',
         '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',
         '/resource:'+str(archive)+',Payload','/out:'+str(setup),'Setup.cs'],check=True)
-source=release/'WavePilot-4.5.1-Source.zip'
+source=release/'WavePilot-4.6.3-Source.zip'
 with zipfile.ZipFile(source,'w',zipfile.ZIP_DEFLATED) as z:
     for f in sorted(root.rglob('*')):
         rel=f.relative_to(root)

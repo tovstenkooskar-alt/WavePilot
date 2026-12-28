@@ -109,6 +109,29 @@ int parseCash(const Mat& ink){
 }
 }
 int balance(const Mat& f){
+    if(f.rows>f.cols*.63){
+        int h=cvRound(f.cols*9./16);
+        int center=cvRound(.195*h+.395*(f.rows-h));
+        int height=cvRound(h*.066);
+        Mat bar=f(Rect(f.cols/2-f.cols/12,center-height/2,f.cols/6,height));
+        for(int t:{100,75}){
+            auto ink=mask(bar,[&](B c){return c[1]>t&&c[2]<c[1]*.23&&std::abs(c[0]-.25*c[1])<std::max(30.,.26*c[1]);});
+            Mat vertical;cv::transpose(ink,vertical);
+            for(auto r:runs(vertical)){
+                if(r.width<height*.26||std::abs(r.x+r.width/2-height/2)>height*.23)continue;
+                Mat line=Mat::zeros(ink.size(),ink.type());
+                ink.colRange(0,ink.cols).rowRange(r.x,r.br().x).copyTo(line.rowRange(r.x,r.br().x));
+                int value=parseCash(line);if(value>=0)return value;
+                auto glyphs=bounds(line);
+                int delta=glyphs.x+glyphs.br().x-line.cols;
+                if(std::abs(delta)>2&&std::abs(delta)<=f.cols/60){
+                    // Some window captures trim several pixels from one side.
+                    auto centered=line.colRange(std::max(0,delta),line.cols+std::min(0,delta));
+                    value=parseCash(centered);if(value>=0)return value;
+                }
+            }
+        }
+    }
     Mat crop=f(viewport(f,.421875,.167,.15625,.066));
     Mat ink=mask(crop,[](B c){return c[1]>108&&c[2]<c[1]*.23&&std::abs(c[0]-.25*c[1])<std::max(30.,.26*c[1]);});
     ink.rowRange(0,cvRound(ink.rows*.16)).setTo(0);
@@ -131,20 +154,43 @@ vector<Card> cards(const Mat& f){
     vector<Card> result;
     for(int y=0;y<ink.rows;y++){
         if(!cv::countNonZero(ink.row(y)))continue;
-        for(auto span:runs(ink.row(y),std::max(1,f.cols/250))){
+        for(auto span:runs(ink.row(y),f.cols<=960?1:std::max(1,f.cols/250))){
             int w=span.width;
             if(w<f.cols*.025||w>f.cols*.07||cv::countNonZero(ink.row(y)(span))<.73*w)continue;
             int x=cvRound((region.x+span.x+w*.5)*320./f.cols);
             if(std::any_of(result.begin(),result.end(),[&](Card c){return std::abs(x-c.x)<8;}))continue;
+            // The portrait sits half a price-tag width above its upper border.
+            // In a 4:3 window y=161 is already on the price label.
+            int portraitY=cvRound((region.y+y-.46*w)*180./f.rows);
+            if(portraitY<145||portraitY>169)continue;
             int pad=std::max(3,cvRound(w*.085)),top=y+cvRound(w*.08),bottom=std::min(ink.rows,y+cvRound(w*.295));
             if(top>=bottom||w<32)continue;
+            if(w<=46&&f.cols<=960){
+                int first=y+cvRound(w*.08),last=y+cvRound(w*.29);
+                if(last+2>=ink.rows||first<=y||last<=first)continue;
+                auto box=Rect(span.x+pad,first,w-2*pad,last-first);
+                auto small=f(region)(box);
+                int price=-1,agree=0;
+                for(int t:{80,90,115,125}){
+                    auto clean=mask(small,[&](B c){return c[1]>t&&c[1]>std::max(c[0],c[2])+45;});
+                    auto b=bounds(clean);
+                    if(b.height<4||std::abs(b.x+b.br().x-small.cols)>4)continue;
+                    int v=cardPrice(clean,w);
+                    if(v<=0)continue;
+                    if(price>0&&price!=v){agree=0;break;}
+                    price=v;++agree;
+                }
+                if(agree>=2){
+                    result.push_back({x,price,portraitY});continue;
+                }
+            }
             auto digits=ink(Rect(span.x+pad,top,w-2*pad,bottom-top));
             auto b=bounds(digits);
             if(b.y<1||b.height<.07*w||b.height>.19*w||std::abs(b.x+b.br().x-digits.cols)>.12*w||cv::countNonZero(digits)<w*.48)continue;
             int mid=top+b.y+b.height/2;
             if(!cv::countNonZero(ink.row(mid).colRange(span.x,span.x+pad))||
                !cv::countNonZero(ink.row(mid).colRange(span.br().x-pad,span.br().x)))continue;
-            result.push_back({x,cardPrice(digits,w)});
+            result.push_back({x,cardPrice(digits,w),portraitY});
         }
     }
     std::sort(result.begin(),result.end(),[](auto a,auto b){return a.x<b.x;});
@@ -175,7 +221,7 @@ Counter placed(const Mat& f){
     return {};
 }
 namespace {
-int upgradePrice(const Mat& ink,const vector<Rect>& gs){
+int upgradePrice(const Mat& ink,const vector<Rect>& gs,bool wrapped=false){
     int result=0;
     for(size_t i=1;i<gs.size();i++){
         auto g=gs[i];
@@ -187,6 +233,17 @@ int upgradePrice(const Mat& ink,const vector<Rect>& gs){
                 auto box=digit(Rect(a,b,c-a,d-b));
                 return double(cv::countNonZero(box))/box.total();
             };
+            // A wrapped font has wide pixels. A centred stem with a
+            // baseline can be almost as wide as it is tall at 800x600.
+            if(wrapped&&fill(0,h/3,w/4,h-h/3)<.18&&
+               fill(w-1,h/3,w,h-h/3)<.25&&fill(w/2,h/3,w/2+1,h-h/3)>.9&&
+               fill(0,h-1,w,h)>.84&&fill(0,0,w/2,2)>.5){
+                result=result*10+1;continue;
+            }
+            if(wrapped&&fill(0,1,w,h-1)>.84&&fill(0,h/2,w,h/2+1)<.81&&
+               fill(0,1,w,3)>.84&&fill(0,h-3,w,h-1)>.84){
+                result=result*10+8;continue;
+            }
             if(fill((w-1)/2,h/3,w-(w-1)/2,h-h/3)<.20&&
                fill(0,h/3,2,h-h/3)>.55&&fill(w-2,h/3,w,h-h/3)>.55&&
                fill(w/3,0,w-w/3,2)>.65&&fill(w/3,h-2,w-w/3,h)>.65){
@@ -219,6 +276,40 @@ int upgradePrice(const Mat& ink,const vector<Rect>& gs){
 int healthPercent(const Mat& f){
     if(f.empty())return -1;
     auto m=scaled(f);
+    // 4:3 HUD is displaced vertically while the bar width stays fixed.
+    if(f.rows>f.cols*.63){
+        int best=-1,quality=0;
+        for(int y=26;y<=47;y++){
+            int frame=0,dark=0,greenCount=0,end=0;
+            for(int x=100;x<218;x++){
+                frame+=peak(m.at<B>(y-4,x))<65||peak(m.at<B>(y+4,x))<65;
+                int hits=0;
+                for(int dy:{-2,-1,1,2}){
+                    B c=m.at<B>(y+dy,x);
+                    hits+=c[1]>142&&c[1]>c[2]+26&&c[1]>c[0]+40;
+                    dark+=peak(c)<44;
+                }
+                if(hits>=2){end=x-99;++greenCount;}
+            }
+            int score=frame+dark/4+greenCount;
+            if(frame>=85&&end>=2&&greenCount>=end*.75&&dark+4*end>=335&&score>quality){
+                best=cvRound(end*100./118);quality=score;
+            }
+        }
+        if(best>0)return best;
+        // A black fill needs the central white HP caption and the wave line.
+        // Never interpret an empty screen as defeat.
+        for(int y=30;y<=44;y++){
+            int ink=0,black=0,wave=0;
+            for(int x=101;x<218;x++)for(int dy=-2;dy<=2;dy++){
+                B c=m.at<B>(y+dy,x);
+                if(x>=144&&x<=175)ink+=low(c)>130;
+                else black+=peak(c)<35;
+                if(x>=123&&x<=197)wave+=low(m.at<B>(y-10+dy,x))>140;
+            }
+            if(black>=404&&ink>=6&&ink<125&&wave>=8)return 0;
+        }
+    }
     int end=0,frame=0,dark=0;
     for(int x=100;x<218;x++){
         frame+=peak(m.at<B>(19,x))<65||peak(m.at<B>(29,x))<65;
@@ -229,6 +320,11 @@ int healthPercent(const Mat& f){
             dark+=peak(c)<44;
         }
         if(n>=2)end=x-99;
+    }
+    if(end<2&&frame>=87&&dark>=360&&f.rows<=f.cols*.63){
+        int ink=0;
+        for(int y=22;y<=27;y++)for(int x=145;x<=175;x++)ink+=low(m.at<B>(y,x))>145;
+        if(ink>=6&&ink<135)return 0;
     }
     if(frame<87||end<2||dark+4*end<360)return -1;
     return std::min(100,cvRound(end*100./118));
@@ -249,7 +345,7 @@ static bool maxLabel(const Mat& region){
     }
     return true;
 }
-Panel panel(const Mat& f){
+static Panel readPanel(const Mat& f){
     auto m=scaled(f);Panel p;
     auto bar=[&](int x,int y,int width,int type){
         for(int dy=-1;dy<=1;dy++){
@@ -312,8 +408,155 @@ Panel panel(const Mat& f){
     }
     return p;
 }
+// Small clients can dock the stats on the left. The price wraps below
+// the currency symbol. Require both neighbouring buttons and the stats frame.
+// The small docked panel uses a wide pixel font. Read the green row
+// separately from the mixed-colour full-size font and the overlapping speed icon.
+static bool compactMax(const Mat& ink){
+    auto gs=runs(ink);
+    if(gs.size()!=3)return false;
+    for(auto g:gs)if(g.width<10||g.width>18||g.height<7||g.height>14||
+        std::abs(g.y-gs[0].y)>2)return false;
+    auto lit=[&](int i,int x,int y){
+        auto r=gs[i];
+        return ink.at<uchar>(r.y+cvRound(y*(r.height-1)/8.),r.x+cvRound(x*(r.width-1)/8.))!=0;
+    };
+    int score=0;
+    for(int x:{1,7}){
+        score+=lit(0,x,1)+lit(0,x,7)+lit(1,x,7)+lit(2,x,0)+lit(2,x,8);
+        score+=!lit(2,x,4);
+    }
+    return score>=10&&lit(0,4,4)&&!lit(0,4,7)&&lit(1,4,0)&&!lit(1,4,7)&&
+        lit(2,4,4)&&!lit(2,4,0)&&!lit(2,4,8);
+}
+static Panel docked(const Mat& f){
+    auto m=scaled(f,960,540);
+    for(int left:{0,706,714})for(int y=330;y<=390;y++){
+        auto row=m.ptr<B>(y)+left;
+        if(!white(row[45])||!white(row[190]))continue;
+        int line=0;
+        for(int x=36;x<212;x+=2)line+=white(row[x]);
+        if(line<79)continue;
+        auto bar=[&](int x,int dy,int channel){
+            for(int j=-3;j<=3;j++){
+                int n=0;
+                for(int i=x;i<x+54;i++){
+                    B c=m.at<B>(y+dy+j,left+i);
+                    n+=channel==0?c[0]>128&&c[1]>75&&c[2]<80:
+                       channel==2?c[2]>125&&std::max(c[0],c[1])<80:green(c);
+                }
+                if(n>=45)return true;
+            }
+            return false;
+        };
+        if(!bar(99,13,0)||!bar(99,58,0)||!bar(174,13,2)||!bar(174,58,2))continue;
+        Panel p;p.open=true;
+        p.buy={(left+51)/3,cvRound((y+35)/3.)};
+        p.dismiss={cvRound((left+219)/3.),cvRound((y-176)/3.)};
+        p.stamp=m(Rect(left+39,y-174,161,165)).clone();
+        p.name=mask(m(Rect(left+40,y-172,161,17)),white);
+        // The speed control overlaps the lower left corner on 4:3.
+        int rim=0,side=0;
+        for(int dy=55;dy<=62;dy++){
+            int n=0;
+            for(int x=57;x<80;x++)n+=green(m.at<B>(y+dy,left+x));
+            rim=std::max(rim,n);
+        }
+        for(int dy=19;dy<54;dy++){
+            bool hit=false;
+            for(int x=79;x<=86;x++)hit|=green(m.at<B>(y+dy,left+x));
+            side+=hit;
+        }
+        if(!bar(24,13,1)||rim<17||side<28)return p;
+        auto ink=mask(m(Rect(left+25,y+18,54,36)),[](B c){return c[1]>72&&c[1]>std::max(c[0],c[2])+39;});
+        p.maximum=maxLabel(m(Rect(left+25,y+18,54,36)))||compactMax(ink);
+        if(p.maximum)return p;
+        Mat trans;cv::transpose(ink,trans);
+        auto rows=runs(trans,1);
+        if(rows.size()!=2)return p;
+        auto sign=rows[0],line2=rows[1];
+        if(sign.width<5||line2.width<4||sign.height>17||std::abs(sign.y+sign.height/2-27)>5)return p;
+        auto digitsLine=ink.rowRange(line2.x,line2.br().x);
+        auto gs=runs(digitsLine);
+        if(gs.size()<2||gs.size()>6)return p;
+        for(auto g:gs)if(g.height<line2.width*.65)return p;
+        p.offer=true;
+        gs.insert(gs.begin(),Rect{});
+        p.price=upgradePrice(digitsLine,gs,true);
+        if(p.price<0)p.price=number(digitsLine,4);
+        return p;
+    }
+    return {};
+}
+Panel panel(const Mat& f){
+    if(f.empty())return {};
+    int h=cvRound(f.cols*9./16);
+    if(f.rows>h+3){
+        auto side=docked(f);
+        if(side.open&&(side.offer||side.maximum))return side;
+        // Locate the blue targeting border and red sell border together.
+        // On tall clients the HUD remains proportional to the client width.
+        int gap=f.rows-h;
+        auto at=[&](int top){
+            auto p=readPanel(f.rowRange(top,top+h));
+            p.top=top;p.height=h;return p;
+        };
+        for(int top:{gap/2,gap/2+16,0,gap}){
+            if(top>gap)continue;
+            auto p=at(top);if(p.open)return p;
+        }
+        for(int top=0;top<=gap;top++){
+            auto row=f.ptr<B>(top+cvRound(h*119./180));
+            int pairs=0;
+            for(int x=270;x<286;x+=2){
+                auto blue=row[x*f.cols/320],red=row[(x+24)*f.cols/320];
+                pairs+=blue[0]>125&&blue[1]>75&&blue[2]<75&&red[2]>135&&std::max(red[0],red[1])<75;
+            }
+            if(pairs>=6){auto p=at(top);if(p.open)return p;}
+        }
+    }
+    auto normal=readPanel(f);
+    if(normal.open)return normal;
+    return docked(f);
+}
+int waveNumber(const Mat& f){
+    if(f.empty()||f.cols<500)return -1;
+    auto band=viewport(f,.455,.045,.157,.126);
+    auto ink=mask(f(band),white);Mat rows;cv::transpose(ink,rows);
+    for(auto line:runs(rows)){
+        int h=line.width;if(h<6||h<f.rows*.009||h>f.rows*.045)continue;
+        auto m=ink.rowRange(line.x,line.br().x);
+        auto glyphs=runs(m);
+        for(int i=1;i+1<int(glyphs.size());++i){
+            auto slash=glyphs[i];
+            if(slash.x+band.x<f.cols*.49||slash.x+band.x>f.cols*.57||slash.height<h*.8||slash.width<.6*h||slash.width>1.65*h)continue;
+            int diag=0,total=0;
+            for(int y=0;y<slash.height;y++)for(int x=0;x<slash.width;x++)
+                if(m.at<uchar>(y+slash.y,x+slash.x)){
+                    ++total;diag+=std::abs((x+.5)/slash.width+(y+.5)/slash.height-1)<.23;
+                }
+            if(total<4||diag<total*.89||total>.38*slash.area())continue;
+            int j=i-1;
+            while(j>0&&glyphs[j].x-glyphs[j-1].br().x<h*.42)--j;
+            if(i-j>3||slash.x-glyphs[i-1].br().x>h*.5)continue;
+            int value=0;
+            for(;j<i;j++){
+                if(glyphs[j].height<.72*h){value=-1;break;}
+                int d=readDigit(m(glyphs[j]),5,76);
+                if(d<0){value=-1;break;}
+                value=value*10+d;
+            }
+            if(value>=0)return value;
+        }
+    }
+    return -1;
+}
 int speed(const Mat& f){
     Mat roi=f(viewport(f,.0126,.7635,.046,.053));
+    if(f.rows>f.cols*.63){
+        int h=cvRound(f.cols*9./16);
+        roi=f(Rect(cvRound(.0126*f.cols),f.rows-cvRound(.304*h),cvRound(.046*f.cols),cvRound(.053*h)));
+    }
     if(cv::countNonZero(mask(roi,[](B c){return peak(c)<65;}))<roi.total()*.43)return 0;
     auto gold=mask(roi,[](B c){return c[2]>155&&c[1]>113&&c[0]<88&&c[2]>=c[1];});
     if(cv::countNonZero(gold)>roi.total()*.025&&bounds(gold).width>roi.cols*.36)return 2;
@@ -321,7 +564,7 @@ int speed(const Mat& f){
     // The active 1.5x label can also be white, including during hover.
     std::erase_if(gs,[&](Rect r){return r.width<roi.cols*.025;});
     if(gs.size()>=3&&gs.size()<=4&&bounds(ink).width>roi.cols*.62&&
-       gs.front().width>=roi.cols*.09&&gs.back().width>=roi.cols*.13&&
+       gs.front().width>=std::max(2,cvRound(roi.cols*.09))&&gs.back().width>=roi.cols*.13&&
        cv::countNonZero(ink)>roi.total()*.025)return 2;
     if(gs.size()!=2||gs[0].width<roi.cols*.11||gs[1].width<roi.cols*.13||gs[1].width>.34*roi.cols)return 0;
     return readDigit(ink(gs[0]),5,72)==1?1:0;
@@ -414,6 +657,7 @@ bool label(const Mat& ink,const Mask& target){
 EndScreen outcome(const Mat& f){
     EndScreen end;
     const auto bannerArea=viewport(f,.26,.026,.48,.343);
+    bool redTitle=false,goldTitle=false;
     for(auto result:{Outcome::win,Outcome::loss}){
         auto ink=mask(f(bannerArea),[&](B c){return result==Outcome::win?
             c[2]>=200&&c[1]>130&&c[1]<230&&c[0]<100:c[2]>155&&std::max(c[1],c[0])<75;});
@@ -424,7 +668,14 @@ EndScreen outcome(const Mat& f){
                 int dx=int((1-scale)*.5*ink.cols);
                 auto m=ink(Rect(dx,row.x,ink.cols-2*dx,row.width));
                 auto r=bounds(m);
-                if(std::abs(r.x+r.br().x-m.cols)>.06*f.cols||r.width<r.height*5)continue;
+                if(std::abs(r.x+r.br().x-m.cols)>.06*f.cols)continue;
+                // Localized headings have different lengths and letter shapes.
+                // Colour alone never enables replay. Validate the rest of the dialog below.
+                if(scale==1.&&r.width>f.cols*.075&&r.width>r.height*2.3&&
+                   cv::countNonZero(m(r))>r.area()*.11&&cv::countNonZero(m(r))<r.area()*.85){
+                    if(result==Outcome::win)goldTitle=true;else redTitle=true;
+                }
+                if(r.width<r.height*5)continue;
                 if(label(m,result==Outcome::win?bannerWIN:bannerLOSS)){
                     if(end.state!=Outcome::unknown&&end.state!=result)return {};
                     end.state=result;break;
@@ -432,7 +683,7 @@ EndScreen outcome(const Mat& f){
             }
         }
     }
-    if(end.state==Outcome::unknown)return {};
+    if(end.state==Outcome::unknown&&redTitle==goldTitle)return {};
     int left=f.cols/8,upper=f.rows/2;
     Mat roi=f(Rect(left,upper,f.cols-2*left,f.rows-upper));
     Mat yes=mask(roi,[](B c){return c[1]>75&&c[1]>1.65*std::max(c[0],c[2]);});
@@ -448,10 +699,46 @@ EndScreen outcome(const Mat& f){
                 return false;
             };
             if(!edge(no,bar.x,y+h)||!edge(yes,x,y)||!edge(yes,x,y+h))continue;
-            if(cv::countNonZero(yes(Rect(x+w/3,y+h/4,w/3,h/2)))<w*.15)continue;
+            bool caption=cv::countNonZero(yes(Rect(x+w/3,y+h/4,w/3,h/2)))>=w*.15;
+            if(!caption&&end.state!=Outcome::unknown)continue;
             Rect msg(roi.cols/2-cvRound(.85*w),y-cvRound(.59*w),cvRound(1.7*w),cvRound(.26*w));
             bool prompt=msg.y>=0&&msg.x>=0&&msg.br().x<=roi.cols&&label(mask(roi(msg),white),bannerAGAIN);
             // Endless reward animations can shift Play Again independently of both buttons.
+            if(!prompt&&y>=cvRound(.60*w)&&w>=36&&w<=f.cols*.14){
+                // Small windows wrap the red caption. Verify the prompt line,
+                // both symmetric borders and the centred green label.
+                auto title=mask(roi(Rect(roi.cols/2-w,y-cvRound(.60*w),2*w,cvRound(.30*w))),white);
+                auto text=bounds(title);
+                auto glyph=yes(Rect(x+w/4,y+h/5,w/2,3*h/5));
+                auto r=bounds(glyph);
+                prompt=text.width>1.45*w&&text.height>.06*w&&text.height<.21*w&&
+                    std::abs(text.x+text.br().x-2*w)<.10*w&&r.width>.22*w&&r.width<.43*w&&
+                    std::abs(r.x+r.br().x-glyph.cols)<.1*w&&cv::countNonZero(glyph)>w*.55;
+            }
+            if(end.state==Outcome::unknown){
+                // Localized or scaled title. Require the reward panel, prompt and
+                // two framed buttons. A red title by itself never triggers input.
+                int cy=upper+y,mid=f.cols/2;
+                if(w<36||w>f.cols*.145||cy<2.5*w||y<.61*w)continue;
+                int span=cvRound(1.9*w);
+                auto line=bounds(mask(roi(Rect(roi.cols/2-span,y-cvRound(.61*w),
+                    2*span,cvRound(.39*w))),white));
+                if(line.width<.75*w||line.height<.045*w||line.height>.34*w||
+                    std::abs(line.x+line.br().x-2*span)>.22*w)continue;
+                auto word=bounds(yes(Rect(x+w/5,y+h/5,3*w/5,3*h/5)));
+                if(caption&&(word.width<.08*w||word.width>.57*w||std::abs(word.x+word.br().x-w*.6)>.12*w))continue;
+                // Exclude the frame itself. There must be a label on the red button too.
+                if(cv::countNonZero(no(Rect(bar.x+w/6,y+h/5,2*w/3,3*h/5)))<w*.18)continue;
+                int neutral=0;
+                for(int sign:{-1,1})for(int k=0;k<8;k++){
+                    B c=f.at<B>(cy-cvRound((.86+k*.175)*w),mid+sign*w);
+                    neutral+=peak(c)>=16&&peak(c)<59&&peak(c)-low(c)<7;
+                }
+                if(neutral<14)continue;
+                end.state=goldTitle?Outcome::win:Outcome::loss;
+                if(!caption)return end; // hover may hide text, never start a click here
+                prompt=true;
+            }
             if(!prompt){
                 constexpr Mask yesText={0x640603066f83f181ULL,0x3018783f01806030ULL,0xe3f0188003018000ULL,0x7e3f0187ULL,0x0ULL,0x0ULL};
                 auto glyph=yes(Rect(x+w/4,y+h/5,w/2,3*h/5));
@@ -465,7 +752,7 @@ EndScreen outcome(const Mat& f){
     }
     return end;
 }
-P menu(const Mat& f,int world,int level){
+static P menuPanel(const Mat& f,int world,int level){
     if(world<1||world>2||level<1||level>6)return {};
     auto mark=[&](int x,int y){
         B c=f.at<B>(y*f.rows/720,x*f.cols/1280);
@@ -495,21 +782,56 @@ P menu(const Mat& f,int world,int level){
         if(x==(world==1?596:669)&&bars[0].color==1)game={x/4,mid/4};
     }
     if(game.x)return game;
-    auto bars=edges(858,998,214,419);vector<P> rows;
-    for(size_t i=1;i<bars.size();i++){
-        auto a=bars[i-1],b=bars[i];
-        if(b.b-a.y<18||b.b-a.y>27||a.color!=b.color)continue;
-        int y=(a.y+b.b)/2;
-        if(rows.empty()?std::abs(y-242)>12:y-rows.back().y<25||y-rows.back().y>33)return {};
-        rows.emplace_back(a.color,y);
-    }
-    if(int(rows.size())<level)return {};
-    if(rows[level-1].x==1)return {232,rows[level-1].y/4};
+    // At 800px the one-pixel row outlines are blended with black. Inspect
+    // both edges of the requested row, never renumbering around locked rows.
+    auto stripe=[&](int expected){
+        int best=0,color=0;
+        for(int y=expected-3;y<=expected+3;y++){
+            int count[4]={};
+            for(int x=854;x<1002;x+=3){
+                B c=f.at<B>(y*f.rows/720,x*f.cols/1280);
+                if(c[2]>45&&c[2]>1.6*std::max(c[0],c[1]))++count[3];
+                else if(c[1]>45&&c[1]>1.6*std::max(c[0],c[2]))++count[2];
+                else if(low(c)>57&&peak(c)-low(c)<32)++count[1];
+            }
+            for(int k=1;k<=3;k++)if(count[k]>best){best=count[k];color=k;}
+        }
+        return best>=37?color:0;
+    };
+    int shift=cvRound((level-1)*28.8);
+    int status=stripe(230+shift);
+    if(!status||status==3||stripe(253+shift)!=status)return {};
+    int label=0;
+    for(int y=235+shift;y<=248+shift;y+=2)for(int x=875;x<980;x+=2)
+        label+=mark(x,y)!=0;
+    if(label<5)return {};
+    if(status==1)return {232,cvRound((242+shift)/4.)};
     auto v=edges(879,974,453,539);
     if(v.size()!=2||v[0].color!=2||v[1].color!=2||v[1].b-v[0].y<34||v[1].b-v[0].y>55)return {};
     int ink=0;
     for(int y=v[0].y+10;y<v[1].b-7;y+=2)for(int x=886;x<970;x+=3)ink+=mark(x,y)==2;
     return ink>=18?P(232,(v[0].y+v[1].b)/8):P{};
+}
+P menu(const Mat& f,int world,int level){
+    if(f.empty())return {};
+    // The chooser scales with width in tiled windows. Locate the first
+    // button border and validate both buttons and heading in panel space.
+    int h=cvRound(f.cols*9./16);
+    if(h>=f.rows-3||h<300)return menuPanel(f,world,level);
+    int top=(f.rows-h)/2;
+    int expected=226*h/720;
+    for(int y=std::max(expected,top+expected-40);y<=std::min(f.rows-h+expected,top+expected+40);++y){
+        int count=0;
+        for(int x=571;x<=621;x+=5){
+            B c=f.at<B>(y,x*f.cols/1280);
+            count+=low(c)>145||(c[1]>=125&&c[1]>std::max(c[2],c[0])*1.55);
+        }
+        if(count<9)continue;
+        int offset=y-expected;
+        auto button=menuPanel(f.rowRange(offset,offset+h),world,level);
+        if(button.x)return {button.x,cvRound((180.*offset+button.y*h)/f.rows)};
+    }
+    return {};
 }
 bool preview(const Mat& before,const Mat& after,P q){
     if(q.x<7||q.x>312||q.y<10||q.y>155)return false;

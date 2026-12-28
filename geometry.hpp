@@ -1,5 +1,6 @@
 #pragma once
 #include "pilot.hpp"
+#include "stability.hpp"
 namespace wp {
 // Compare fixed scenery outside the cursor, HUD and the placement disk centre.
 // The reference is immutable until a new camera pose has been verified.
@@ -36,6 +37,31 @@ struct Geometry {
         }
         if(strict)return all>=75&&matched*100>=all*70&&sectors>=6&&road>=75&&hits*100>=road*72;
         return all>=55&&matched*100>=all*55&&sectors>=4&&road>=55&&hits*100>=road*52;
+    }
+    // Keep an established camera lock when enemies hide the gate.
+    // Require both an unchanged background and a substantial surviving lane.
+    bool sameLane(const Mat& f,const Plan& live)const{
+        if(reference.empty()||f.empty()||live.roof||live.road.empty()||!layout.exits()||
+           layout.road.empty()||live.road.size()!=layout.road.size())return false;
+        for(auto& g:live.gates)for(auto& old:layout.gates)
+            if(old.exit&&!g.exit&&dist(g.center,old.center)<15)return false;
+        Mat common;cv::bitwise_and(layout.road,live.road,common);
+        int hit=cv::countNonZero(common),area=cv::countNonZero(layout.road);
+        auto m=scaled(f);
+        if(hit<145||hit*100<area*46||hit*100<cv::countNonZero(live.road)*38){
+            // The route detector deliberately drops the entire red carpet if
+            // enemies hide the two exit lamps. Test only previously locked
+            // carpet pixels; red scenery cannot establish a new route here.
+            auto carpet=[](B c){return c[2]>=52&&c[2]<=143&&c[2]>2.6*std::max(c[0],c[1])&&c[0]<38&&c[1]<35;};
+            int total=0,same=0;unsigned sectors=0;
+            for(int y=40;y<140;y++)for(int x=12;x<308;x++){
+                P q(x,y);if(!layout.road.at<uchar>(q)||!carpet(reference.at<B>(q)))continue;
+                ++total;
+                if(carpet(m.at<B>(q))){++same;sectors|=1u<<((y/35)*6+x/54);}
+            }
+            if(total<200||same*100<total*52||same<145||!(sectors&(sectors-1)))return false;
+        }
+        return previewStill(reference,m,m,{-100,-100});
     }
     bool usable(const Mat& f,const Plan& p,double t,P skip={-100,-100})const{
         const double age=t-confirmed;

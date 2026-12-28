@@ -1,8 +1,8 @@
 #include <winver.h>
 1 ICON "compat/wave.ico"
 1 VERSIONINFO
-FILEVERSION 4,5,1,0
-PRODUCTVERSION 4,5,1,0
+FILEVERSION 4,6,3,0
+PRODUCTVERSION 4,6,3,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -10,10 +10,10 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "FileDescription", "WavePilot 4.5.1\0"
-   VALUE "FileVersion", "4.5.1.0\0"
+   VALUE "FileDescription", "WavePilot 4.6.3\0"
+   VALUE "FileVersion", "4.6.3.0\0"
    VALUE "ProductName", "WavePilot\0"
-   VALUE "ProductVersion", "4.5.1\0"
+   VALUE "ProductVersion", "4.6.3\0"
    VALUE "OriginalFilename", "WavePilot.exe\0"
   END
  END

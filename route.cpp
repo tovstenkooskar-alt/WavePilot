@@ -35,7 +35,7 @@ P contact(P q,const Mat& road,int range){
     return best;
 }
 vector<Gate> findGates(const Mat& lamps,const Mat& dark,const Mat& door,const Mat& road,
-                       const Mat& blue,const Mat& f,bool exit){
+                       const Mat& blue,const Mat& f,bool exit,bool redLane=false){
     auto blobs=components(lamps,3,118);
     vector<Gate> out;
     for(auto b:blobs){
@@ -78,7 +78,10 @@ vector<Gate> findGates(const Mat& lamps,const Mat& dark,const Mat& door,const Ma
             // Small star fragments next to a dark unit have no deep doorway.
             if(b.n<=6&&best<52)continue;
             int adjacent=count(lamps,p,13)-b.n;
-            if(adjacent>std::max(10,b.n/2)&&rim<52)continue;
+            // A red Exit sign can sit immediately above the lamp on indoor maps.
+            bool signAbove=redLane&&rim>=24&&b.n>=10&&best>=50&&
+                           count(lamps,p,7)==b.n&&count(lamps,p+P(10,-12),5)>=8;
+            if(adjacent>std::max(10,b.n/2)&&rim<52&&!signAbove)continue;
         }
         if(!pair&&strong<std::max(2.,b.n*.3))continue;
         if(exit&&count(blue,hole,16)>=5)continue;
@@ -239,7 +242,7 @@ Plan analyze(const Mat& frame,Inference* model,bool endless){
     Plan a;
     Mat road=Mat::zeros(H,W,CV_8U),red=road.clone(),blue=road.clone(),dark=road.clone(),door=road.clone(),cloud=road.clone();
     a.blocked=road.clone();a.road=road.clone();
-    Mat rust=road.clone(),blueVeto=road.clone(),net;
+    Mat carpet=road.clone(),rust=road.clone(),blueVeto=road.clone(),net;
     if(model)net=model->predict(f);
     int sky=0,center=0;
     for(int y=0;y<H;y++)for(int x=0;x<W;x++){
@@ -254,6 +257,7 @@ Plan analyze(const Mat& frame,Inference* model,bool endless){
         if(!field(p)){a.blocked.at<uchar>(p)=255;continue;}
         bool green=g>=29&&g<=115&&g>=b-2&&g>r+7&&b>7;
         bool brick=r>=108&&r<=202&&g>=42&&g<=133&&r>=1.43*g&&r<2.8*g&&std::abs(g-b)<18;
+        if(!endless&&r>=52&&r<=143&&r>2.6*std::max(g,b)&&b<38&&g<35)carpet.at<uchar>(p)=255;
         if(brick)rust.at<uchar>(p)=255;
         if(green||pred[0])road.at<uchar>(p)=255;
         if(v-l<14&&l>=62&&v<174)cloud.at<uchar>(p)=255;
@@ -270,11 +274,28 @@ Plan analyze(const Mat& frame,Inference* model,bool endless){
         cv::morphologyEx(input,input,cv::MORPH_OPEN,cv::getStructuringElement(cv::MORPH_RECT,{3,3}));
         components(input,105,11000,&a.road);
     };
-    clean(road);
-    if(cv::countNonZero(a.road)<480)clean(rust);
+    if(!endless){
+        cv::morphologyEx(carpet,carpet,cv::MORPH_OPEN,cv::getStructuringElement(cv::MORPH_RECT,{3,3}));
+        components(carpet,320,10000,&a.road);
+    }
+    bool redLane=cv::countNonZero(a.road)>0;
+    if(redLane&&findGates(red,dark,door,a.road,blue,f,true,true).empty()){
+        // Do not replace another map's lane with an unrelated red decoration.
+        a.road.setTo(0);redLane=false;
+    }
+    if(redLane){
+        // Indoor tiles next to the carpet are dark grey. Keep the road margin
+        // and reject black openings, bright props and saturated colours.
+        for(int y=44;y<136;y++)for(int x=18;x<303;x++){
+            P q(x,y);auto c=f.at<B>(q);
+            if(low(c)>=32&&peak(c)<42&&peak(c)-low(c)<=8&&count(a.road,q,18)>=38)
+                a.blocked.at<uchar>(q)=0;
+        }
+    }else clean(road);
+    if(!redLane&&cv::countNonZero(a.road)<480)clean(rust);
     if(cv::countNonZero(a.road)<270)clean(cloud);
     cv::bitwise_or(blueVeto,blue,blueVeto);
-    a.gates=findGates(red,dark,door,a.road,blueVeto,f,true);
+    a.gates=findGates(red,dark,door,a.road,blueVeto,f,true,redLane);
     auto entrances=findGates(blue,dark,door,a.road,blue,f,false);
     // Resolve conflicts before path tracing. A single opening cannot serve both roles.
     std::erase_if(a.gates,[&](const Gate& e){
@@ -382,7 +403,12 @@ vector<P> Plan::sites(const vector<P>& units,const vector<P>& failed,bool infini
         }
         if(forbidden||merit<=-1e4)continue;
         for(auto f:forks)if(dist(q,f)<28){merit+=38-dist(q,f)*.6;break;}
-        for(auto p:units)merit-=std::max(0.,24-dist(q,p))*.88;
+        if(!units.empty()){
+            double closest=1e6;
+            for(auto p:units)closest=std::min(closest,dist(q,p));
+            // Keep a gap for selection, but prefer a compact line on the same lane.
+            merit+=std::max(0.,54.-3.*std::abs(closest-14.));
+        }
         merit+=std::min(550,count(road,q,21))*.13+std::min(155,count(road,q,12))*.18;
         int tier=defenseTier(q,units);
         if(tier){

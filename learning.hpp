@@ -3,8 +3,20 @@
 namespace wp {
 // Statistics are separate from the network that estimates whether construction is legal.
 struct MatchTrace{
+    string openingKey;
+    int preference=-1,executed=-1;
     double start=0,last=0;
-    int hp=-1,candidate=-1;
+    int hp=-1,candidate=-1,wave=0,sampleWave=-1;
+    void readWave(int value){
+        if(value<=wave||value>999){sampleWave=-1;return;}
+        if(value==sampleWave&&(!wave||value-wave<=std::max(5,int((last-lastWaveAt)/3)))){wave=value;lastWaveAt=last;}
+        sampleWave=value;
+    }
+    double lastWaveAt=0;
+    double progress(double elapsed,bool infinite)const{
+        if(!infinite||!wave)return elapsed;
+        return .35*elapsed+.65*wave/(wave+25.);
+    }
     struct Point {
         int feature; double time; int hp;
         int earlyHp=-1,lateHp=-1;
@@ -28,6 +40,7 @@ class Tutor{
 public:
     Tutor(const std::filesystem::path&,Logger);
     ~Tutor();
+    int opening(const string& key);
     static int feature(const Plan&,P);
     void finish(const MatchTrace&,bool infinite,bool win,double end);
     double bonus(bool infinite,int feature)const;

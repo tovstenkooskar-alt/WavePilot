@@ -5,8 +5,8 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Forms;
 [assembly: AssemblyTitle("WavePilot Setup")]
-[assembly: AssemblyVersion("4.5.1.0")]
-[assembly: AssemblyInformationalVersion("4.5.1")]
+[assembly: AssemblyVersion("4.6.3.0")]
+[assembly: AssemblyInformationalVersion("4.6.3")]
 class Setup {
     static readonly string AppName="WavePilot "+typeof(Setup).Assembly.GetName().Version.ToString(3);
     static void Unpack(string folder, bool dry) {
