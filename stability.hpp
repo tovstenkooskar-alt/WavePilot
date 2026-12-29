@@ -68,8 +68,13 @@ struct PurchaseProof{
     int cash;
     bool marked;
     int debits=0,stars=0;
+    bool debit(int after,int divisor=3)const{
+        // Income can reduce a debit. A lost leading digit can make it impossibly large.
+        return card.cost>0&&after>=0&&cash-after>=std::max(1,card.cost/divisor)&&
+               cash-after<=card.cost+std::max(2,card.cost/10);
+    }
     bool observe(int after,bool newStar,bool visible){
-        bool paid=after>=0&&cash-after>=std::max(1,card.cost/3);
+        bool paid=debit(after);
         debits=paid?debits+1:0;
         stars=(!marked&&newStar&&!visible)?stars+1:0;
         return (debits>=2&&!visible)||stars>=2;

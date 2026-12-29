@@ -10,6 +10,7 @@ Mat raw(const std::filesystem::path& path){
     if(!w||pixels%w)return {};
     Mat f(pixels/w,w,CV_8UC4);in.seekg(0);in.read((char*)f.data,pixels*4);return f;
 }
+#ifdef WP_PROBE
 string inspect(const Mat& f){
     std::ostringstream s;
     auto end=outcome(f);auto c=placed(f);auto p=panel(f);
@@ -26,6 +27,7 @@ string inspect(const Mat& f){
 #endif
     return s.str();
 }
+#endif
 }
 #ifdef WP_PROBE
 #include <iostream>

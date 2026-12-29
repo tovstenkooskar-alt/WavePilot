@@ -59,6 +59,13 @@ struct CameraSchool{
         while(samples.size()<768&&in>>s.view>>s.dx>>s.dy>>s.wheel>>s.reward>>s.context>>s.opening)
             if(valid(s))samples.push_back(s);
     }
+    // A portal contradicted by a blue entrance on the clean recheck
+    // discredits the move that led to it, even if the match later succeeds.
+    bool rejectMove(std::vector<Sample>& path){
+        if(path.empty())return false;
+        Sample bad=path.back();path.pop_back();
+        return train({bad},0.);
+    }
     bool train(const std::vector<Sample>& path,double reward,const string& finalView={},
                const string& deck={},int action=-1,double strategyReward=0){
         // Only one vote per similar state in a match, keeping its last action.

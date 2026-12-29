@@ -2,11 +2,11 @@ from pathlib import Path
 import subprocess as sp, shutil, os, re, sys, concurrent.futures
 root=Path(__file__).resolve().parent
 os.chdir(root)
-obj,out,sdk=[root.parent/f for f in ('wpobj463','wpbuild463','wpdeps')]
+obj,out,sdk=[root.parent/f for f in ('wpobj506','wpbuild506','wpdeps')]
 lib=sdk/'ucrt64'
 for folder in [obj,out,out/'platforms']:folder.mkdir(exist_ok=True,parents=True)
 qt=lib/'include/qt6'
-flags=['-std=c++20','-O2','-Wa,-mbig-obj','-DNOMINMAX','-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0a00','-DQT_NO_KEYWORDS','-DWP_ROUTE','-Wall','-Wextra']
+flags=['-std=c++20','-O2','-Wa,-mbig-obj','-DNOMINMAX','-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0a00','-DQT_NO_KEYWORDS','-Wall','-Wextra']
 for path in [lib/'include/opencv5',qt,qt/'QtWidgets',qt/'QtCore',qt/'QtGui',sdk/'ort/build/native/include']:flags.extend(['-isystem',str(path)])
 def run(args):sp.run(list(map(str,args)),check=True)
 def compile(src):
@@ -46,5 +46,5 @@ if __name__=='__main__':
             objects=list(pool.map(compile,Path('.').glob('*.cpp')))
         if 'compile' in sys.argv:sys.exit(0)
         run(['windres','app.rc','-O','coff','-o',obj/'app.o'])
-        run(['g++',*objects,obj/'app.o','-L'+str(lib/'lib'),'-lQt6Widgets','-lQt6Gui','-lQt6Core','-lopencv_imgproc','-lopencv_core','-ld3d11','-ldxgi','-lgdi32','-luser32','-ldwmapi','-lole32','-mwindows','-s','-o',out/'WavePilot.exe'])
+        run(['g++',*objects,obj/'app.o','-L'+str(lib/'lib'),'-lQt6Widgets','-lQt6Gui','-lQt6Core','-lopencv_imgproc','-lopencv_core','-ld3d11','-ldxgi','-lgdi32','-luser32','-lws2_32','-lwinhttp','-lrstrtmgr','-lcrypt32','-ldwmapi','-lole32','-loleaut32','-lwbemuuid','-mwindows','-s','-o',out/'WavePilot.exe'])
     package()

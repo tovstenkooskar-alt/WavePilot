@@ -36,6 +36,28 @@ inline Rect viewport(const Mat& m,double x,double y,double w,double h){
 struct Card { int x=0, cost=-1, portraitY=161; };
 struct Counter {int count=-1,limit=-1; bool full() const{return limit>0&&count>=limit;} bool operator==(const Counter&)const=default;};
 struct Panel {bool open=false, offer=false;int price=-1; Mat stamp; bool maximum=false; int level=-1; Mat name; int top=0,height=0; P buy{},dismiss{};};
+struct Stats {
+    double damage=0,range=0,cooldown=0;
+    bool valid()const{return damage>0&&damage<1e7&&range>0&&range<300&&cooldown>=.05&&cooldown<=60;}
+    double power()const{return valid()?damage/cooldown*(1+std::min(60.,range)/100):0;}
+    bool operator==(const Stats&)const=default;
+};
+struct UpgradeStats {
+    Stats current,next;
+    bool valid()const{return current.valid()&&next.valid()&&next.damage>=current.damage&&
+        next.damage<=current.damage*10&&next.range>=current.range*.7&&next.range<=current.range*3&&
+        next.cooldown>=current.cooldown*.15&&next.cooldown<=current.cooldown*2;}
+    bool operator==(const UpgradeStats&)const=default;
+};
+UpgradeStats readStats(const Mat&,const Panel&);
+inline bool buildInstead(int cost,int upgrade,int remaining,const Stats& card,const UpgradeStats& change){
+    if(cost<=0||remaining==0)return false;
+    if(upgrade<=0)return true;
+    int count=std::min(remaining<0?100:remaining,upgrade/cost);
+    if(!change.valid()||!card.valid())return count>=1;
+    double gain=change.next.power()-change.current.power();
+    return count>0?count*card.power()>=gain:card.power()/cost>=gain/upgrade;
+}
 enum class Outcome {unknown,win,loss};
 struct EndScreen {Outcome state=Outcome::unknown; P yes{};};
 int healthPercent(const Mat&);
@@ -62,7 +84,10 @@ bool star(const Mat& m,P q);
 struct Gate {P center, contact; bool exit; float quality;};
 struct Plan {
     Mat road,blocked;
-    bool ring=false;
+    bool ring=false,provisional=false;
+    vector<P> defenseForks;
+    bool useJunction();
+    bool conflictsWith(const Plan&)const;
     P junction{},hub{};
     double ringScale=1;
     int flank(P q)const;
@@ -87,9 +112,30 @@ struct Window {
     uintptr_t id=0; unsigned long pid=0; int x=0,y=0,w=0,h=0;
     bool operator==(const Window&)const=default;
 };
+// Home embeds the caption in the client. Keep one content rectangle
+// across the Home -> game transition, with Win32's normal top inset.
+inline Window contentArea(Window w,int top,int inset){
+    if(w.y==top&&inset>0&&inset<=w.h-270){w.y+=inset;w.h-=inset;}
+    return w;
+}
+inline bool sameArea(Window a,Window b){
+    return a.id&&a.id==b.id&&a.pid==b.pid&&a.x==b.x&&a.w==b.w&&
+        std::abs(a.y-b.y)<=1&&std::abs(a.h-b.h)<=1;
+}
 vector<Window> enumerate();
-struct Options {int world=0,level=0,slot=1,delay=100; bool diagnostics=false,learn=false,infinite=false,turn=true,unlimited=true,win=true,loss=true,titles=true;};
-struct Job{Window window;Options opt;};
+struct Options {int world=0,level=0,slot=1,delay=100; bool diagnostics=false,learn=false,infinite=false,turn=true,unlimited=true,win=true,loss=true,titles=true,transit=false,rejoin=false,field=false,privateServer=false;};
+inline void configureEntry(Options& o,bool homeEnabled,bool privateEnabled){
+    o.rejoin=o.transit&&homeEnabled&&(privateEnabled||o.world>0||o.infinite);
+    o.privateServer=o.rejoin&&privateEnabled;
+}
+struct Job{
+    Window window;Options opt;
+    // nullopt while recovering, empty window on terminal failure.
+    std::function<std::optional<Window>(Window)> recover{};
+    std::function<bool(Window)> closeFault{};
+    std::function<bool(Window)> confirmClose{};
+    std::function<void()> abortClose{};
+};
 struct Stopped{};
 struct Grid{int columns=0,width=0,height=0;};
 inline Grid gridFor(int count,int width,int height,int borderX,int borderY){
@@ -105,10 +151,29 @@ inline Grid gridFor(int count,int width,int height,int borderX,int borderY){
 }
 void tileWindows(vector<Job>& jobs);
 struct Lost:std::runtime_error{using runtime_error::runtime_error;};
+struct FocusLost:Lost{using Lost::Lost;};
 struct WindowUnavailable:Lost{using Lost::Lost;};
+struct Teacher {
+    virtual ~Teacher()=default;
+    virtual int sample(const Mat&,int,int,int,int,double)=0;
+    virtual int count()const=0;
+    virtual bool waiting()const=0;
+    virtual void pause(double)=0;
+    virtual bool checkpoint()=0;
+    virtual bool save()=0;
+};
+struct F8Button {
+    bool held=false;
+    bool pressed(bool down){bool rising=down&&!held;held=down;return rising;}
+};
+vector<int> lessonSizes(const std::filesystem::path&);
+bool editLesson(const std::filesystem::path&,int);
+std::unique_ptr<Teacher> teacher(const std::filesystem::path&);
 struct IO{
     virtual void selectClients(const vector<Job>&){}
     virtual ~IO()=default;
+    virtual void checkFocus(){}
+    virtual bool awaitFocus(){return false;}
     // Independent, read-only capture. Never use as authority for a click.
     virtual bool backgroundMenu(const Window&,P){return false;}
     virtual Mat snapshot(const Window&)const{return {};}
@@ -117,6 +182,9 @@ struct IO{
     virtual Mat grab(const Window&,bool background=false)=0;
     virtual void aim(P)=0;
     virtual void press(P)=0;
+    virtual void searchLegacy(){throw Lost("Ввод в поиск недоступен");}
+    virtual void escapeMenu(){throw Lost("Клавиши меню недоступны");}
+    virtual void walk(int,int){throw Lost("Ходьба недоступна");}
     virtual void view(int dx,int dy,int wheel)=0;
     virtual void wait(int ms)=0;
     virtual string backend()=0;
@@ -126,6 +194,5 @@ using Logger=std::function<void(int,const string&)>;
 void run(IO&,const vector<Job>&,std::atomic<bool>&,Logger,const std::filesystem::path&,std::shared_ptr<Inference> model={});
 int testSessions(const std::filesystem::path& data);
 Mat raw(const std::filesystem::path&);
-string inspect(const Mat&);
 int selfTest(const std::filesystem::path& fixtures={});
 }

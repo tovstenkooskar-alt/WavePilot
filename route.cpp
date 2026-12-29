@@ -84,7 +84,7 @@ vector<Gate> findGates(const Mat& lamps,const Mat& dark,const Mat& door,const Ma
             if(adjacent>std::max(10,b.n/2)&&rim<52&&!signAbove)continue;
         }
         if(!pair&&strong<std::max(2.,b.n*.3))continue;
-        if(exit&&count(blue,hole,16)>=5)continue;
+        if(exit&&(count(blue,hole,16)>=5||count(blue,p,10)>=5))continue;
         if(!pair&&(rim<20||b.w>2*b.h||b.h>3*b.w))continue;
         P lane=contact(hole,road,pair?46:large?40:33);
         if(!pair&&exit&&dist(lane,hole)<5&&rim<43)continue;
@@ -104,6 +104,7 @@ void trace(Plan& plan){
     vector<P> targets;
     for(auto& gate:plan.gates)if(gate.exit)targets.push_back(gate.contact);
     if(targets.empty())for(auto& gate:plan.gates)targets.push_back(gate.contact);
+    vector<Mat> depths;
     for(auto start:targets){
         // Keep the entire walkable component even if some entry doors are off-screen.
         Mat depth(H,W,CV_32S,cv::Scalar(-1));
@@ -127,6 +128,7 @@ void trace(Plan& plan){
             plan.approaches.push_back(approach);
         }
         if(depth.at<int>(far)<14)continue;
+        depths.push_back(depth);
         plan.paths.push_back(std::move(branch));
         for(auto& gate:plan.gates){
             if(gate.exit||depth.at<int>(gate.contact)<=14)continue;
@@ -153,6 +155,28 @@ void trace(Plan& plan){
         int arcs=0,hits=0;
         for(int i=0;i<36;i++){arcs+=!ring[(i+35)%36]&&ring[i]&&ring[(i+1)%36];hits+=ring[i];}
         if(arcs>=3&&hits>=7&&hits<=25)plan.forks.push_back(p);
+    }
+    // Require three arms on a second circle. Decorations and detached
+    // green islands must not become emergency targets.
+    for(P fork:plan.forks){
+        if(fork.y<45||fork.y>123||fork.x<32||fork.x>287)continue;
+        bool arm[48]={};int total=0,arcs=0;
+        for(int i=0;i<48;i++){
+            double t=i*CV_PI/24;
+            P q=fork+P(cvRound(22*cos(t)),cvRound(22*sin(t)));
+            arm[i]=count(plan.road,q,2)>=10;
+            total+=arm[i];
+        }
+        for(int i=0;i<48;i++)arcs+=!arm[(i+47)%48]&&arm[i]&&arm[(i+1)%48];
+        if(arcs<3||total<8||total>38)continue;
+        bool connected=false;
+        for(const auto& depth:depths){
+            int d=depth.at<int>(fork);
+            if(d>=9&&d<=(plan.exits()?56:126)){connected=true;break;}
+        }
+        if(!connected)continue;
+        if(std::any_of(plan.gates.begin(),plan.gates.end(),[&](const Gate& g){return dist(g.center,fork)<26;}))continue;
+        plan.defenseForks.push_back(fork);
     }
 }
 }
@@ -227,6 +251,9 @@ static void fitRing(Plan& a,const Mat& f,const vector<Gate>& entries){
         }
     }
     if(a.ring){
+        if(std::any_of(entries.begin(),entries.end(),[&](auto& e){return dist(e.center,portal.center)<24;})){
+            a.ring=false;return;
+        }
         std::erase_if(a.gates,[&](auto& g){return g.exit&&dist(g.center,portal.center)<30;});
         a.gates.insert(a.gates.begin(),portal);
     }
@@ -336,12 +363,30 @@ Plan analyze(const Mat& frame,Inference* model,bool endless){
     return a;
 }
 int Plan::exits()const{return std::count_if(gates.begin(),gates.end(),[](auto g){return g.exit;});}
+bool Plan::conflictsWith(const Plan& other)const{
+    for(const auto& out:gates)if(out.exit)
+        for(const auto& in:other.gates)if(!in.exit&&
+            (dist(out.center,in.center)<16||(dist(out.center,in.center)<25&&dist(out.contact,in.contact)<11)))return true;
+    return false;
+}
+bool Plan::useJunction(){
+    if(roof||exits()||!entries()||paths.empty()||road.empty()||cv::countNonZero(road)<600||defenseForks.empty())return false;
+    provisional=true;
+    return true;
+}
 bool Plan::usable(bool)const{
     if(roof||cv::countNonZero(road)<290||paths.empty())return false;
-    return exits()>0;
+    return exits()>0||(provisional&&!defenseForks.empty()&&entries()>0);
 }
 bool Plan::matches(const Plan& other,bool infinite)const{
     if(!usable(infinite)||!other.usable(infinite))return false;
+    if(conflictsWith(other)||other.conflictsWith(*this))return false;
+    if(provisional||other.provisional){
+        if(!provisional||!other.provisional)return false;
+        Mat overlap;cv::bitwise_and(road,other.road,overlap);
+        if(cv::countNonZero(overlap)<.72*std::max(cv::countNonZero(road),cv::countNonZero(other.road)))return false;
+        if(std::none_of(defenseForks.begin(),defenseForks.end(),[&](P p){return near(p,other.defenseForks,9);}))return false;
+    }
     if(exits()&&!other.exits())return false;
     for(auto& a:gates)if(a.exit||!exits()){
         for(auto& b:other.gates)if(a.exit==b.exit&&dist(a.center,b.center)<7&&dist(a.contact,b.contact)<12)return true;
@@ -384,17 +429,21 @@ vector<P> Plan::sites(const vector<P>& units,const vector<P>& failed,bool infini
     for(int y=44;y<136;y+=3)for(int x=18;x<303;x+=3){
         P q(x,y);
         if(ring&&dist(q,hub)<17*ringScale)continue;
+        if(provisional&&!near(q,defenseForks,24))continue;
         if(blocked.at<uchar>(q)||near(q,units,8)||near(q,failed,7)||count(blocked,q,3)>9)continue;
         if(count(support,q,18)<27||count(road,q,18)<38)continue;
         double merit=-1e4;
         bool forbidden=false;
         for(auto& g:gates){
             double d=dist(q,g.center);
-            if(d<(g.exit?26:19)){forbidden=true;break;}
+            if(d<(g.exit?26:(provisional?34:22))){forbidden=true;break;}
+            if(provisional){merit=0;continue;}
             if(exitsOnly&&!g.exit)continue;
             if(d>(expand?112:76)||dist(q,g.contact)>(expand?98:62))continue;
             P axis=g.contact-g.center;
             if(axis.dot(q-g.center)<0)continue;
+            if(g.exit&&infinite&&!ring&&axis.dot(axis)>36&&
+                axis.dot(q-g.contact)<0&&!defenseTier(q,units)&&!near(q,defenseForks,22))continue;
             int nearby=0;
             for(auto u:units)nearby+=dist(u,g.contact)<54;
             double score=42-std::abs(d-38)*.9-nearby*46;
@@ -416,6 +465,7 @@ vector<P> Plan::sites(const vector<P>& units,const vector<P>& failed,bool infini
             for(const auto& lane:approaches)covered=std::max(covered,count(lane,q,17));
             merit+=tier*500+std::min(190,covered)*.44;
         }
+        if(!ring&&near(q,defenseForks,22))merit+=infinite?115:42;
         options.emplace_back(merit,q);
     }
     std::sort(options.begin(),options.end(),[](auto a,auto b){return a.first>b.first;});

@@ -1,13 +1,27 @@
 #include "observation.hpp"
 #include "pilot.hpp"
+#include "field.hpp"
 #include "stability.hpp"
 #include "geometry.hpp"
 #include <fstream>
 namespace wp {
 int selfTest(const std::filesystem::path& data){
+    if(int e=field::School::check())return 470+e;
+    if(!data.empty()&&std::filesystem::exists(data/"panel40.raw")){
+        auto m=raw(data/"panel40.raw");auto s=readStats(m,panel(m));
+        if(s.current!=Stats{65,15,1}||s.next!=Stats{97.5,18,1})return 478;
+    }
+    Stats s{100,20,1};
+    if(!buildInstead(2000,4000,2,s,{s,{260,20,1}})||buildInstead(2000,4000,1,s,{s,{260,20,1}})||
+       buildInstead(2000,4000,2,s,{s,{200,20,.5}})||!buildInstead(1200,4000,-1,{},{}))return 476;
     if(gridFor(3,2560,1400,16,39).columns!=3||gridFor(4,2560,1400,16,39).columns!=3||
        gridFor(4,3840,2100,16,39).columns!=4||gridFor(7,2560,1400,16,39).columns||
        gridFor(6,2560,1400,16,39).height!=600)return 221;
+    Window home=contentArea({1,38052,8,0,800,630},0,31);
+    Window game=contentArea({1,38052,8,31,800,600},0,31);
+    if(home.y!=31||home.h!=599||game.h!=600||!sameArea(home,game)||
+       sameArea(home,{1,38053,8,31,800,600})||sameArea(home,{1,38052,8,35,800,599})||
+       contentArea({2,1,824,639,800,631},639,31).y!=670)return 222;
     int sessions=testSessions(data);
     if(sessions)return 10+sessions;
     Mat blank(180,320,CV_8UC4,cv::Scalar(88,95,115,255));

@@ -1,4 +1,5 @@
 #include "pilot.hpp"
+#include "lobby_popup.hpp"
 #include "digits.hpp"
 #include <bit>
 #include <numeric>
@@ -108,7 +109,58 @@ int parseCash(const Mat& ink){
     return values.size()==1?*values.begin():-1;
 }
 }
+// Short 16:9 windows can have the same vertical offset as a 4:3 HUD.
+// Anchor to the framed health bar, independently of the monitor aspect ratio.
+static int shiftedBar(const Mat& m,int* center=nullptr){
+    int best=-1,confidence=0;
+    for(int y=21;y<=47;y++){
+        int dark=0,fill=0,end=0,frame=0,caption=0;
+        for(int x=100;x<218;x++){
+            frame+=(peak(m.at<B>(y-4,x))<65||peak(m.at<B>(y-5,x))<65||peak(m.at<B>(y-6,x))<65)&&
+                   (peak(m.at<B>(y+4,x))<65||peak(m.at<B>(y+5,x))<65||peak(m.at<B>(y+6,x))<65);
+            int votes=0;
+            for(int dy:{-2,-1,1,2}){
+                B c=m.at<B>(y+dy,x);
+                votes+=c[1]>140&&c[1]>c[2]+26&&c[1]>c[0]+40;
+                dark+=peak(c)<50;
+                if(x>=144&&x<178)caption+=low(c)>146;
+            }
+            if(votes>=2){++fill;end=x-99;}
+        }
+        if(frame<78||caption<4||end<2||fill<end*.73||dark+4*end<332)continue;
+        int score=2*frame+fill+dark/4;
+        if(score>confidence){confidence=score;best=cvRound(end*100./118);if(center)*center=y;}
+    }
+    return best;
+}
+static int shiftedBalance(const Mat& f,bool normalize=false){
+    int center=0;
+    if(shiftedBar(scaled(f),&center)<0)return -1;
+    auto band=f(viewport(f,.415,(center+4.)/180.,.17,13./180));
+    if(normalize){
+        Mat compact;
+        cv::resize(band,compact,{band.cols,cvRound(f.cols*13./320.)},0,0,cv::INTER_AREA);
+        band=compact;
+    }
+    int value=-1,count=0;
+    for(int t:{115,85,65,136}){
+        auto ink=mask(band,[t](B c){return c[1]>t&&c[2]<c[1]*.27&&c[0]<c[1]*.61;});
+        Mat vertical;cv::transpose(ink,vertical);
+        for(auto r:runs(vertical)){
+            if(r.width<band.rows*.18||r.width>band.rows*.48)continue;
+            Mat line=Mat::zeros(ink.size(),ink.type());
+            ink.rowRange(r.x,r.br().x).copyTo(line.rowRange(r.x,r.br().x));
+            int amount=parseCash(line);
+            if(amount<0)continue;
+            if(value>=0&&value!=amount)return -1;
+            value=amount;count++;break;
+        }
+    }
+    if(count==0&&!normalize&&f.rows>f.cols*.63)return shiftedBalance(f,true);
+    return count>=2?value:-1;
+}
 int balance(const Mat& f){
+    if(f.empty()||f.cols<320||f.rows<180)return -1;
     if(f.rows>f.cols*.63){
         int h=cvRound(f.cols*9./16);
         int center=cvRound(.195*h+.395*(f.rows-h));
@@ -138,7 +190,28 @@ int balance(const Mat& f){
     int a=parseCash(ink);
     if(a>=0)return a;
     a=parseCash(mask(crop,green));
-    if(a>=0||crop.rows>50)return a;
+    if(a>=0)return a;
+    if(crop.rows>50){
+        auto shifted=shiftedBalance(f);
+        if(shifted>=0||f.cols<1500||f.rows>f.cols*.63)return shifted;
+        // A window inset or UI offset can move the dollar line outside
+        // the default strip. Never infer funds from green text alone.
+        if(waveNumber(f)<0)return -1;
+        int confirmed=-1;
+        for(int dy:{-4,4,8,12}){
+            auto band=f(viewport(f,.421875,.167+dy/180.,.15625,.066));
+            auto parse=[&](int threshold){
+                return parseCash(mask(band,[threshold](B c){
+                    return c[1]>threshold&&c[2]<c[1]*.27&&c[0]<c[1]*.61;
+                }));
+            };
+            int n=parse(108);
+            if(n<0||n!=parse(83))continue;
+            if(confirmed>=0&&confirmed!=n)return -1;
+            confirmed=n;
+        }
+        return confirmed;
+    }
     // At small scales require agreement across two green thresholds.
     auto sample=[&](int threshold){
         return parseCash(mask(crop,[threshold](B c){
@@ -146,11 +219,11 @@ int balance(const Mat& f){
         }));
     };
     int soft=sample(70);
-    return soft>=0&&soft==sample(85)?soft:-1;
+    return soft>=0&&soft==sample(85)?soft:shiftedBalance(f);
 }
-vector<Card> cards(const Mat& f){
+static vector<Card> readDeck(const Mat& f,int threshold=98){
     auto region=viewport(f,.1,.877,.8,.123);
-    auto ink=mask(f(region),green);
+    auto ink=mask(f(region),[=](B c){return c[1]>threshold&&c[1]>std::max(c[0],c[2])+60;});
     vector<Card> result;
     for(int y=0;y<ink.rows;y++){
         if(!cv::countNonZero(ink.row(y)))continue;
@@ -196,6 +269,47 @@ vector<Card> cards(const Mat& f){
     std::sort(result.begin(),result.end(),[](auto a,auto b){return a.x<b.x;});
     return result;
 }
+vector<Card> cards(const Mat& f){
+    if(f.empty())return {};
+    auto result=readDeck(f);
+    if(f.cols<600||f.rows<330||f.cols>4096)return result;
+    bool missing=result.empty()||std::any_of(result.begin(),result.end(),[](Card c){return c.cost<=0;});
+    if(!missing)return result;
+    // Retry just the lower strip. Keep the actual aspect ratio and convert
+    // positions back into the same 320x180 input coordinates.
+    auto band=f.rowRange(f.rows*7/8,f.rows);
+    if(result.empty()){
+        int hits=0;
+        for(int y=0;y<band.rows;y+=2)for(int x=band.cols/5;x<4*band.cols/5;x+=2)
+            hits+=green(band.at<B>(y,x));
+        if(hits<10)return result;
+    }
+    vector<Card> hits;
+    int width=f.cols<1152?1600:1280;
+    int h=cvRound(double(f.rows)*width/f.cols);
+    if(h<360||h>1800)return result;
+    Mat canvas(h,width,CV_8UC4);
+    int top=cvRound((f.rows*7/8)*double(h)/f.rows);
+    if(top>cvRound(h*.877))return result;
+    auto strip=canvas.rowRange(top,h);
+    cv::resize(band,strip,strip.size(),0,0,width>f.cols?cv::INTER_LINEAR:cv::INTER_AREA);
+    for(int t:{78,102,124}){
+        auto alt=readDeck(canvas,t);
+        for(auto c:alt)if(c.cost>0)hits.push_back(c);
+    }
+    for(auto c:hits){
+        int count=0;bool conflict=false;
+        for(auto a:hits)if(std::abs(a.x-c.x)<=2){
+            if(a.cost!=c.cost)conflict=true;else count++;
+        }
+        if(conflict||count<2)continue;
+        auto found=std::find_if(result.begin(),result.end(),[&](Card a){return std::abs(a.x-c.x)<8;});
+        if(found==result.end())result.push_back(c);
+        else if(found->cost<=0&&std::abs(found->x-c.x)<=2)found->cost=c.cost;
+    }
+    std::sort(result.begin(),result.end(),[](Card a,Card b){return a.x<b.x;});
+    return result;
+}
 Counter placed(const Mat& f){
     auto ink=mask(f(viewport(f,.37,.741,.26,.075)),[](B c){return low(c)>=170&&peak(c)-low(c)<42;});
     Mat transpose;cv::transpose(ink,transpose);
@@ -226,13 +340,33 @@ int upgradePrice(const Mat& ink,const vector<Rect>& gs,bool wrapped=false){
     for(size_t i=1;i<gs.size();i++){
         auto g=gs[i];
         // Below 12 pixels, thinning to one column makes a blurred 4 look like a 1.
-        if(g.height<=11&&g.height>=7&&g.width>=5){
+        if(g.height<=11&&g.height>=(wrapped?6:7)&&g.width>=5){
             auto digit=ink(g);
             int w=g.width,h=g.height;
             auto fill=[&](int a,int b,int c,int d){
                 auto box=digit(Rect(a,b,c-a,d-b));
                 return double(cv::countNonZero(box))/box.total();
             };
+            if(wrapped&&w>=5){
+                // Wide 0 and 8 differ in the centre stroke. A weak middle row
+                // can disappear entirely with nearest-neighbour sampling.
+                auto band=[&](int row){return fill(w/3,row,w-w/3,row+1);};
+                double mid=std::max(band((h-1)/2),band(h/2));
+                bool top=std::max(band(0),band(1))>.6;
+                bool base=std::max(band(h-1),band(h-2))>.6;
+                bool sides=fill(0,1,(w+2)/3,h-1)>.32&&fill(w-(w+2)/3,1,w,h-1)>.32;
+                bool lowerHole=false;
+                for(int r=h/2+1;r<h-1;r++)if(band(r)<.36&&fill(0,r,w/3,r+1)>.25&&fill(w-w/3,r,w,r+1)>.25)
+                    lowerHole=true;
+                if(top&&base&&sides&&mid>.67&&lowerHole&&fill(w-w/3,1,w,h/2)>.27&&fill(0,1,w/3,h/2)>.27){
+                    result=result*10+8;continue;
+                }
+                if(top&&base&&sides&&mid<.21){result*=10;continue;}
+                if(base&&fill(0,h/3,w/4,h-2)<.25&&fill(w-w/4,h/3,w,h-2)<.25&&
+                   fill(w/3,1,w-w/3,h-1)>.5&&fill(0,0,w/2,2)>.24){
+                    result=result*10+1;continue;
+                }
+            }
             // A wrapped font has wide pixels. A centred stem with a
             // baseline can be almost as wide as it is tall at 800x600.
             if(wrapped&&fill(0,h/3,w/4,h-h/3)<.18&&
@@ -326,7 +460,7 @@ int healthPercent(const Mat& f){
         for(int y=22;y<=27;y++)for(int x=145;x<=175;x++)ink+=low(m.at<B>(y,x))>145;
         if(ink>=6&&ink<135)return 0;
     }
-    if(frame<87||end<2||dark+4*end<360)return -1;
+    if(frame<87||end<2||dark+4*end<360)return shiftedBar(m);
     return std::min(100,cvRound(end*100./118));
 }
 static bool maxLabel(const Mat& region){
@@ -482,11 +616,90 @@ static Panel docked(const Mat& f){
         for(auto g:gs)if(g.height<line2.width*.65)return p;
         p.offer=true;
         gs.insert(gs.begin(),Rect{});
-        p.price=upgradePrice(digitsLine,gs,true);
-        if(p.price<0)p.price=number(digitsLine,4);
+        int best=-1,votes=0;
+        for(int t:{72,90,110,128}){
+            auto digits=mask(m(Rect(left+25,y+18+line2.x,54,line2.width)),[t](B c){
+                return c[1]>t&&c[1]>std::max(c[0],c[2])+39;
+            });
+            auto parts=runs(digits);
+            if(parts.size()+1!=gs.size())continue;
+            parts.insert(parts.begin(),Rect{});
+            int price=upgradePrice(digits,parts,true);
+            if(price<=0)continue;
+            if(price!=best){
+                if(votes>0){best=-1;votes=0;break;}
+                best=price;
+            }
+            votes++;
+        }
+        p.price=votes>=2?best:-1;
+
         return p;
     }
     return {};
+}
+UpgradeStats readStats(const Mat& frame,const Panel& p){
+    if(!p.open||p.maximum||frame.empty())return {};
+    Mat area=panelArea(frame,p);
+    Mat roi=p.buy.x?p.stamp:area(viewport(area,.769,.388,.195,.177));
+    if(roi.empty())return {};
+    UpgradeStats out;
+    for(int channel=0;channel<3;channel++){
+        Mat ink=mask(roi,[&](B c){
+            if(channel==0)return c[2]>125&&c[0]<55&&c[1]<55;
+            if(channel==1)return c[0]>125&&c[1]>68&&c[2]<55;
+            return c[0]>100&&c[0]>c[1]+12&&c[1]>c[2]+10&&c[2]>70;
+        });
+        Mat rows;cv::transpose(ink,rows);
+        vector<Rect> glyphs;
+        int n=0;
+        for(auto row:runs(rows)){
+            if(row.width<std::max(4,roi.rows/28))continue;
+            if(++n>2)return {};
+            auto gs=runs(ink.rowRange(row.x,row.br().x));
+            for(auto r:gs){r.y+=row.x;glyphs.push_back(r);}
+        }
+        // DAMAGE:, RANGE:, COOLDOWN: in the English pixel HUD. Require
+        // an actual colon and the short dash + arrow before the new value.
+        int first=channel==0?7:channel==1?6:9;
+        if(int(glyphs.size())<first+4)return {};
+        int height=glyphs[0].height;
+        if(height<6||glyphs[first-1].width>height*.55)return {};
+        int arrow=-1;
+        for(int i=first+1;i+2<int(glyphs.size());i++){
+            auto r=glyphs[i],next=glyphs[i+1];
+            if(r.height<height*.46&&r.width>height*.4&&next.height>height*.75&&
+               r.y<next.y+height*.68&&r.y>next.y+height*.18){arrow=i;break;}
+        }
+        if(arrow<0)return {};
+        auto value=[&](int a,int b){
+            double x=0,divisor=1;bool dot=false;
+            for(int i=a;i<b;i++){
+                auto r=glyphs[i];
+                if(r.height<height*.45&&r.width<height*.5&&i>a&&i+1<b&&!dot){
+                    dot=true;continue;
+                }
+                if(r.height<height*.65)return -1.;
+                auto glyph=ink(r);
+                int digit=readDigit(glyph,7,69);
+                if(digit<0&&r.width>=6&&r.height>=8){
+                    // The stat font has different 5/8 shapes from the money font.
+                    string bits;
+                    for(int j=0;j<5;j++)for(int k=0;k<4;k++)
+                        bits+=glyph.at<uchar>((2*j+1)*r.height/10,(2*k+1)*r.width/8)?'#':'.';
+                    if(bits=="####" "#..." "###." "...#" "###.")digit=5;
+                    if(bits==".##." "#..#" ".##." "#..#" ".##.")digit=8;
+                }
+                if(digit<0)return -1.;
+                x=x*10+digit;if(dot)divisor*=10;
+            }
+            return x/divisor;
+        };
+        auto attr=channel==0?&Stats::damage:channel==1?&Stats::range:&Stats::cooldown;
+        out.current.*attr=value(first,arrow);
+        out.next.*attr=value(arrow+2,int(glyphs.size()));
+    }
+    return out.valid()?out:UpgradeStats{};
 }
 Panel panel(const Mat& f){
     if(f.empty())return {};
@@ -619,8 +832,12 @@ int ballotLayout(const Mat& frame,bool partial){
     return best;
 }
 }
-int vote(const Mat& frame){return ballotLayout(frame,false);}
+int vote(const Mat& frame){
+    int dx=ballotLayout(frame,false);
+    return dx&&lobby::popup(frame).x?0:dx;
+}
 bool voting(const Mat& frame){
+    if(lobby::popup(frame).x)return false;
     if(ballotLayout(frame,true))return true;
     auto f=scaled(frame);
     // During fade-in the black cards can cover the board before the colour captions arrive.

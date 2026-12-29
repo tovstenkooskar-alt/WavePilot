@@ -224,6 +224,8 @@ void Tutor::finish(const MatchTrace& match,bool infinite,bool win,double end){
         double survival=std::min(1.,age/180.);
         double hp=(site.hp>0&&match.hp>0)?1.-2.*std::clamp((site.hp-match.hp)/100.,0.,1.):0.;
         double reward=.35*(win?1.:-1.)+.25*(2*match.progress(duration,infinite)-1)+.20*(2*survival-1)+.20*hp;
+        if(infinite&&match.wave>=50&&duration>=.5&&match.points.size()>=3&&age>=90)
+            reward+=.35;
         // Use the short-term team outcome too. Late waves should not erase a good opening.
         if(site.hp>0&&site.earlyHp>0&&site.lateHp>0){
             auto defense=[](int start,int end){return 1.-2.*std::clamp((start-end)/40.,0.,1.);};

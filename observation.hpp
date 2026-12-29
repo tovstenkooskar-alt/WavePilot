@@ -12,8 +12,12 @@ inline bool board(const Mat& f){
     if(line>77&&bar>81)return true;
     // A card can dim or vanish temporarily during a purchase. The health
     // bar in 4:3 is below the 16:9 sampling line.
-    if(f.rows>f.cols*.63&&healthPercent(f)>0)return true;
-    return !cards(f).empty()&&balance(f)>=0;
+    const int hp=healthPercent(f);
+    if(f.rows>f.cols*.63&&hp>0)return true;
+    // In a short wide client the cards can be hidden behind the selected unit.
+    // Require two independent HUD elements before accepting this alternate layout.
+    if(hp>0&&(balance(f)>=0||waveNumber(f)>0))return true;
+    return hp<=0&&!cards(f).empty()&&balance(f)>=0;
 }
 inline bool hasCard(const Mat& f,Card c){
     for(auto a:cards(f))if(std::abs(a.x-c.x)<=2&&a.cost==c.cost)return true;
@@ -58,9 +62,22 @@ inline bool verified(Hint a,Hint b,Counter first,Counter second){
         (a==Hint::model||positive(a))&&(b==Hint::model||positive(b));
 }
 inline bool crossAt(const Mat& f,P center){
+    if(f.empty()||center.x<5||center.x>314||center.y<5||center.y>174)return false;
     auto m=scaled(f);int n=0;
     for(int y=-4;y<=4;y++)for(int x=-4;x<=4;x++)n+=low(m.at<B>(center+P(x,y)))>155;
-    return n>=5;
+    if(n>=5)return true;
+    // The thin diagonal strokes can be lost when a small X is sampled at 320x180.
+    auto region=f(viewport(f,(center.x-4)/320.,(center.y-4)/180.,8./320,8./180));
+    int quadrants[4]{},ink=0;
+    for(int y=0;y<region.rows;y++)for(int x=0;x<region.cols;x++){
+        if(low(region.at<B>(y,x))<138)continue;
+        ++ink;
+        double dx=(x+.5)/region.cols-.5,dy=(y+.5)/region.rows-.5;
+        if(std::abs(std::abs(dx)-std::abs(dy))<.18&&std::abs(dx)>.06&&std::abs(dy)>.06)
+            ++quadrants[(dx>0)+2*(dy>0)];
+    }
+    return ink>=region.total()*.035&&ink<region.total()*.55&&
+        std::all_of(quadrants,quadrants+4,[](int hits){return hits>=2;});
 }
 inline bool cross(const Mat& f){
     Mat m=scaled(f);int n=0;

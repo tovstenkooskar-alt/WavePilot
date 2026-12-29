@@ -15,7 +15,11 @@ struct MatchTrace{
     double lastWaveAt=0;
     double progress(double elapsed,bool infinite)const{
         if(!infinite||!wave)return elapsed;
-        return .35*elapsed+.65*wave/(wave+25.);
+        double value=.35*elapsed+.65*wave/(wave+25.);
+        // Promote strong Endless runs without treating one OCR spike as a win.
+        if(wave>=50&&elapsed>=.5&&points.size()>=3)
+            value=std::max(value,.88+.09*std::clamp((wave-50)/15.,0.,1.));
+        return value;
     }
     struct Point {
         int feature; double time; int hp;
