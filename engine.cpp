@@ -122,6 +122,42 @@ Target scan(const Mat& f,bool menu=false,bool hint=false){
     }
     return {};
 }
+// This overlay counts only after an already-authorised close. Do not
+// click Continue/Skip or use this detector to start an account recovery.
+bool homeTour(const Mat& f){
+    if(f.empty()||f.cols<640||f.rows<360||f.type()!=CV_8UC4)return false;
+    auto m=lobby::normalize(f);
+    Mat blue;
+    cv::inRange(m,cv::Scalar(218,65,34,0),cv::Scalar(255,131,98,255),blue);
+    vector<vector<P>> shapes;
+    cv::findContours(blue,shapes,cv::RETR_EXTERNAL,cv::CHAIN_APPROX_SIMPLE);
+    for(const auto& shape:shapes){
+        Rect r;
+        for(auto point:shape)r|=Rect(point.x,point.y,1,1);
+        if(r.width<36||r.width>103||r.height<10||r.height>29||r.x<126||r.y<107||
+           r.br().x+r.width+9>=400||r.br().y>=272||cv::countNonZero(blue(r))<r.area()*.66)continue;
+        int offset=r.width+std::max(3,r.width/18);
+        int grey=0,label=0,ink=0,panel=0,text=0,shade=0;
+        for(int y=r.y;y<r.br().y;y++)for(int x=r.x;x<r.br().x;x++){
+            B c=m.at<B>(y,x+offset);
+            grey+=low(c)>28&&peak(c)<59&&peak(c)-low(c)<16;
+            label+=low(c)>150;
+            ink+=low(m.at<B>(y,x))>150;
+        }
+        // Dark body with bright text, on top of the dimmed light Home feed.
+        for(int y=r.y-3*r.height;y<r.y;y++)
+        for(int x=r.x;x<r.br().x+offset;x++){
+            B c=m.at<B>(y,x);
+            panel+=peak(c)<36;
+            text+=low(c)>143;
+        }
+        for(int y=85;y<155;y+=2)for(int x=38;x<123;x+=2){
+            B c=m.at<B>(y,x);shade+=low(c)>=108&&peak(c)<=150&&peak(c)-low(c)<12;
+        }
+        if(grey>r.area()*.65&&label>=4&&ink>=4&&panel>4*r.area()&&text>30&&shade>280)return true;
+    }
+    return false;
+}
 namespace vip {
 // Use native client pixels for Roblox text. Coordinates are translated into
 // the input plane only after both the label and its action have been found.
@@ -429,6 +465,7 @@ bool editLesson(const std::filesystem::path& dir,int index){
 }
 std::unique_ptr<Teacher> teacher(const std::filesystem::path& data){return std::make_unique<LessonRecorder>(data);}
 namespace {
+#include "chat.inc"
 struct Unit{
     P base;
     int slot=0,level=0,miss=0,price=0;
@@ -444,6 +481,11 @@ struct Unit{
     void deferBlind(int cash,double t){
         failedCash=cash;blindMiss=std::min(4,blindMiss+1);
         retryAt=t+std::min(45,4<<blindMiss);
+    }
+    int deferUnreadable(double t){
+        noOffer=std::min(noOffer+1,5);
+        int delay=std::min(60,4<<(noOffer-1));
+        next=t+delay;return delay;
     }
     void clearBlind(){failedCash=-1;blindMiss=0;retryAt=0;}
     Mat title{};
@@ -511,6 +553,12 @@ struct Session{
     int guided=0;
     int learnedPitch=0;
     bool cameraFrozen=false;
+    vector<StrongOpenings::Spot> firstSpots;
+    bool milestoneSaved=false;
+    bool strongMatch()const{
+        return job.opt.infinite&&history.wave>=40&&deployedCount()>=3&&upgrades>=2&&
+               history.start>0&&now()-history.start>=300;
+    }
     void teach(bool win){
         if(!school||(!cameraFrozen&&steps.empty()))return;
         double duration=history.start>0?now()-history.start:0;
@@ -521,8 +569,8 @@ struct Session{
         }
         if(!win&&cameraFrozen&&job.opt.infinite&&history.wave)
             reward=.6*reward+.4*history.progress(std::min(1.,duration/600.),true);
-        if(!win&&cameraFrozen&&job.opt.infinite&&history.wave>=50&&deployedCount()>=3&&duration>=300){
-            reward=std::max(reward,history.progress(std::min(1.,duration/600.),true));
+        if(!win&&cameraFrozen&&strongMatch()){
+            reward=std::max(.9,reward);
             report("Камера · сильный матч Endless · волна "+std::to_string(history.wave));
         }
         if(!win&&!job.opt.infinite){
@@ -591,13 +639,23 @@ struct Session{
             slot.next=std::max(slot.next,now()+60.);
             if(slot.miss==2)report("Нет подтверждения повторной покупки · пауза карточки 60 с");
         }
-        if(site.x)reject(site,std::max(timeout,slot.miss>=2?90.:40.));
+        if(site.x){
+            double hold=std::max(timeout,slot.miss>=2?90.:40.);
+            if(job.opt.infinite){
+                // Even after the slot cooldown expires, repeated green
+                // previews without receipts must not monopolise the same site.
+                if(near(site,unpaidSites,6))hold=std::max(hold,300.);
+                else unpaidSites.push_back(site);
+            }
+            reject(site,hold);
+        }
     }
     ButtonGuard mapClick;
     P menuTarget{};
     bool shared=false,chain=false;
     int imageIndex=0,unreadable=0;
-    double lastImage=-100;
+    double lastImage=-100,lastVetoImage=-100;
+    int vetoPair=0,openingVetoes=0;
     void failure(const string& why,const Mat& f,bool transition=false){
         report(why);
         if(!job.opt.diagnostics||memory.file.empty()||now()-lastImage<(transition?1:6))return;
@@ -646,10 +704,58 @@ struct Session{
     std::optional<UpgradeTicket> upgradeTicket;
     std::optional<PurchaseProof> receipt;
     double receiptDeadline=0;
+    bool comparedEdge=false;
     int badViews=0,visit=0,unseen=0;
     bool buildNext=false,closing=false;
     int closeFailures=0;
     bool recheckFunds=false;
+    int fundsRetry=0;
+    int scoutSteps=0;
+    int exitScans=0;
+    double scanReport=0;
+    double scoutDue=0;
+    bool scout(const Mat& frame,const Plan& a){
+        if(!playing||!job.opt.turn||!started||accepted==1||!owned.empty()||!units.empty()||
+           deployedCount()||receipt||pending||upgradeTicket||closing||awaitPanel>=0||a.roof||
+           a.exits()||!a.entries()||a.road.empty()||cv::countNonZero(a.road)<400||
+           scoutSteps>=2||now()<scoutDue||now()-started>(crowded?24:12)||history.wave>=3||
+           (history.hp>=0&&history.hp<=65)||urgent())return false;
+        if(!board(frame)||healthPercent(frame)<=0||vote(frame)||placed(frame).limit>0||panel(frame).open)return false;
+        auto check=read(48);
+        if(check.empty()||!board(check)||healthPercent(check)<=0||panel(check).open||
+           vote(check)||placed(check).limit>0||outcome(check).state!=Outcome::unknown||urgent())return false;
+        auto b=analyze(check,model,job.opt.infinite);
+        if(b.exits()){
+            // A lamp became visible on the second observation. Do not pan
+            // away from it while searching or use a stale pre-walk frame.
+            next=now()+.06;report("Поиск выхода · появилась метка, сверяю дорогу");return true;
+        }
+        if(!b.entries()||b.roof||b.road.empty()||a.conflictsWith(b))return false;
+        // Follow the visible lane away from its blue entry. Only move before
+        // the first tower, since walking invalidates every screen coordinate.
+        Mat common;cv::bitwise_and(a.road,b.road,common);
+        if(cv::countNonZero(common)<.72*std::max(cv::countNonZero(a.road),cv::countNonZero(b.road)))return false;
+        P goal{};double best=-1;
+        for(int y=44;y<=131;y+=3)for(int x=42;x<279;x+=3){
+            if(!common.at<uchar>(y,x))continue;
+            P q(x,y);double away=200;
+            for(auto& gate:b.gates)away=std::min(away,double(dist(gate.center,q)));
+            if(away<48)continue;
+            double score=away-.55*dist(q,{160,90});
+            if(near(q,b.defenseForks,20))score+=32;
+            if(score>best){best=score;goal=q;}
+        }
+        if(!goal.x||urgent())return false;
+        int key=goal.x<139?2:goal.x>181?8:0;
+        if(goal.y<81)key|=1;
+        if(goal.y>103)key|=4;
+        if(!key)key=goal.x<160?2:8;
+        io.walk(key,scoutSteps?128:166);++scoutSteps;scoutDue=now()+1.4;
+        geometry={};plan={};fromMemory=false;lockedRoad.release();cameraView.clear();steps.clear();
+        clearSites();lastLock=0;next=now()+.16;
+        report("Поиск выхода · короткий шаг от входа "+std::to_string(scoutSteps)+" · перепроверяю дорогу");
+        return true;
+    }
     // Confirmed prices by card and level are local to this match. They only
     // postpone visits. Spending still requires a current panel and balance.
     struct Quote {int cost;double until;};
@@ -724,7 +830,7 @@ struct Session{
     int cancelTries=0;
     double next=0,lastBuy=0,lastUpgrade=0,lastScan=0,lastVote=0,lastReplay=0,begin=0,started=0,announced=0;
     Plan plan;
-    vector<P> failed,owned;
+    vector<P> failed,owned,unpaidSites;
     vector<std::pair<P,double>> rejected;
     double lastProbe=0,lastCancel=0,speedDue=0;
     void refreshSites(double t){
@@ -736,7 +842,7 @@ struct Session{
         rejected.emplace_back(q,now()+seconds);
         failed.push_back(q);
     }
-    void clearSites(){rejected.clear();failed.clear();}
+    void clearSites(){rejected.clear();failed.clear();unpaidSites.clear();}
     vector<Unit> units;
     std::map<int,Slot> slots;
     string status;
@@ -752,21 +858,49 @@ struct Session{
         }
     }
     struct RouteScore {int runs=0,passed=0;};
-    RouteScore routeScores[8][9]{};
+    RouteScore routeScores[lobby::Demonstrations::capacity][9]{};
     // Keep the last movement across camera alignment and the teleport.
     // A changed camera or a stalled detector is not itself a failed transition.
     struct LegEvidence{
         int clip=-1,zone=0;
         double until=0;
+        int decision=0;
     } lastWalk;
-    void gradeRoute(bool ok,int zone=-1){
+    int squareDecisions=0;
+    // Record a teacher once per verified leg, even after the intermediate
+    // checkpoint has consumed lastWalk. Discard old, unrelated attempts.
+    struct Contribution {int zone=0;double when=0;};
+    std::array<Contribution,lobby::Demonstrations::capacity> contributors{};
+    void taught(LegEvidence e){
+        lastWalk=e;
+        if(e.clip>=0&&e.clip<int(contributors.size()))contributors[e.clip]={e.zone,now()};
+    }
+    void finishLeg(int zone,bool success){
+        const double t=now();
+        for(int i=0;i<int(contributors.size());++i){
+            auto e=contributors[i];contributors[i]={};
+            if(!route.school||!e.zone||e.zone!=zone||t-e.when>55||i>=int(route.school->demos.clips.size()))continue;
+            auto& demos=route.school->demos;
+            demos.crossed(i,zone,success);
+            auto count=demos.crossings[i][zone];
+            report("Учитель · участок "+std::to_string(zone)+" · маршрут "+std::to_string(i+1)+
+                (success?" · переход по локации подтверждён":" · участок не пройден")+
+                " · переходов "+std::to_string(count.passed)+"/"+std::to_string(count.attempts));
+        }
+    }
+    void gradeRoute(bool ok,int zone=-1,bool checkpoint=false){
         auto evidence=lastWalk;lastWalk={};
-        if(evidence.clip<0||evidence.clip>=8||evidence.zone!=(zone<0?route.zone:zone)||
-           evidence.zone<0||evidence.zone>=9||now()>evidence.until)return;
+        if(evidence.clip<0||evidence.clip>=lobby::Demonstrations::capacity||evidence.zone!=(zone<0?route.zone:zone)||
+           evidence.zone<0||evidence.zone>=9)return;
+        // Credit a contributing teacher step at the next verified landmark
+        // or crossing, independent of how many other clients were visited.
+        if(evidence.zone==lobby::snow&&evidence.decision>0){
+            if(squareDecisions-evidence.decision>24)return;
+        }else if(now()>evidence.until)return;
         if(route.school)route.school->demos.grade(evidence.clip,evidence.zone,ok);
         auto& a=routeScores[evidence.clip][evidence.zone];++a.runs;a.passed+=ok;
         report("Учитель · участок "+std::to_string(evidence.zone)+" · маршрут "+std::to_string(evidence.clip+1)+
-            (ok?" · переход подтверждён":" · неверный вход или участок не пройден")+
+            (checkpoint?" · ориентир подтверждён":ok?" · переход подтверждён":" · неверный вход или участок не пройден")+
             " · успешных участков "+std::to_string(a.passed)+"/"+std::to_string(a.runs));
     }
     void report(string msg){
@@ -776,13 +910,14 @@ struct Session{
         }
     }
     void reset(){
-        resultAt=stalledAt=0;recoveryChecks=0;offscreen.clear();preferUpgrade=false;quotes.clear();baseStats.clear();upgradesByCard.clear();recommended=0;allowUpgrade=0;attempt.reset();closing=false;closeFailures=0;recheckFunds=false;zeroAt=lostHudAt=0;steps.clear();cameraView.clear();finalViewKey.clear();guided=0;learnedPitch=0;cameraFrozen=false;
+        firstSpots.clear();milestoneSaved=false;openingVetoes=0;
+        fundsRetry=scoutSteps=exitScans=0;scoutDue=scanReport=0;resultAt=stalledAt=0;recoveryChecks=0;offscreen.clear();preferUpgrade=false;quotes.clear();baseStats.clear();upgradesByCard.clear();recommended=0;allowUpgrade=0;attempt.reset();closing=false;closeFailures=0;recheckFunds=false;zeroAt=lostHudAt=0;steps.clear();cameraView.clear();finalViewKey.clear();guided=0;learnedPitch=0;cameraFrozen=false;
         postedMenu={};menuUntil=0;playing=resultSeen=voted=switched=chain=false;
         geometry={};fromMemory=false;lostUnits=0;lastReframe=-100;recovery.success(now());mapClick.reset();unreadable=0;awaitPanel=-1;
         replayMiss=0;replayTries=voteTries=speedTries=turns=accepted=upgrades=empty=zoom=0;panelIndex=-1;closeAfter=0;
         lastBuy=lastUpgrade=lastScan=lastVote=lastReplay=started=0;begin=now();
         pending.reset();cancelTries=0;
-        plan={};history={};buildNext=false;visit=unseen=0;lockedRoad.release();lastLock=0;recent.reset();receipt.reset();upgradeTicket.reset();badViews=0;triedOverview=false;storyPitch=storyMoves=0;missingExit=0;lastProbe=speedDue=0;clearSites();units.clear();owned.clear();slots.clear();
+        plan={};history={};buildNext=false;visit=unseen=0;lockedRoad.release();lastLock=0;recent.reset();receipt.reset();upgradeTicket.reset();badViews=0;comparedEdge=false;triedOverview=false;storyPitch=storyMoves=0;missingExit=0;lastProbe=speedDue=0;clearSites();units.clear();owned.clear();slots.clear();
     }
     Mat read(int wait=0){
         if(wait)io.wait(wait);
@@ -822,15 +957,15 @@ struct Session{
                 if(tutor&&job.opt.learn)tutor->finish(history,job.opt.infinite,win,now());
                 bool held=job.opt.infinite&&history.start>0&&now()-history.start>=180&&deployedCount()>=3&&upgrades>0;
                 teach(win);
-                if(!plan.provisional)book.finish(plan.signature(),owned,win||held);
-                if(!plan.provisional&&school&&cameraFrozen)school->known.finish(plan.signature(),owned,win||held);
+                if(plan.exits())book.finish(plan.signature(),owned,win||held);
+                if(plan.exits()&&school&&cameraFrozen)school->known.finish(plan.signature(),owned,win||held);
                 if(held&&!win)report("Endless · сохраняю проверенные позиции длинного матча");
                 if(win){
                     memory.wins++;
-                    if(!plan.provisional&&!owned.empty()){memory.pose=plan.signature();memory.spots=owned;memory.steps=turns;}
+                    if(plan.exits()&&!owned.empty()){memory.pose=plan.signature();memory.spots=owned;memory.steps=turns;}
                 }else{
                     memory.losses++;
-                    if(!plan.provisional&&memory.pose==plan.signature()){memory.pose.clear();memory.spots.clear();memory.steps=0;}
+                    if(plan.exits()&&memory.pose==plan.signature()){memory.pose.clear();memory.spots.clear();memory.steps=0;}
                 }
                 if(playing)report("Итог матча · постановок "+std::to_string(deployedCount())+
                     (history.wave?" · волна "+std::to_string(history.wave):"")+
@@ -865,7 +1000,7 @@ struct Session{
         }
         // Aim inside the left quarter, away from the caption in the centre.
         P point=confirm.yes;
-        if(shared)point.x-=std::max(2,(160-point.x)/4);
+        if(shared)point.x-=std::max(2,cvRound((160-point.x)/4.));
         io.aim(point);auto hover=read(shared?45:75);
         if(!replayFrame(clean,hover,confirm)){
             io.aim({160,90});deferReplay(hover);return;
@@ -934,7 +1069,7 @@ struct Session{
         report(memory.nice?"Голос за Nice":"Голос за Naughty");next=now()+.45;
     }
     void move(int x,int y,int wheel=0){
-        geometry={};fromMemory=false;io.view(x,y,wheel);turns+=x;zoom+=wheel;
+        geometry={};fromMemory=false;io.view(x,y,wheel);openingVetoes=0;turns+=x;zoom+=wheel;
         learnedPitch+=y;
         if(school&&!cameraFrozen&&!cameraView.empty()){
             CameraSchool::Sample action{cameraView,x,y,wheel};
@@ -949,16 +1084,9 @@ struct Session{
         if(school)if(auto v=school->known.match(signature))return v;
         return book.match(signature);
     }
-    bool allowFork()const{
-        return job.opt.turn&&started>0&&(now()-started>=(crowded?4.:6.)||history.wave>=2||(history.hp>0&&history.hp<=70));
-    }
-    Plan viewOf(const Mat& frame){
-        Plan a=analyze(frame,model,job.opt.infinite);
-        if((plan.provisional||allowFork())&&a.useJunction()&&!ready(a))a.provisional=false;
-        return a;
-    }
+    Plan viewOf(const Mat& frame){return analyze(frame,model,job.opt.infinite);}
     bool fixedScene(const Mat& f,const Plan& live)const{
-        if(geometry.layout.provisional||geometry.layout.conflictsWith(live))return false;
+        if(geometry.layout.conflictsWith(live)||(!live.exits()&&owned.empty()))return false;
         return geometry.usable(f,live,now())||(!owned.empty()&&geometry.sameLane(f,live));
     }
     bool ready(const Plan& p){
@@ -966,8 +1094,7 @@ struct Session{
     }
     bool newPose(const Mat& frame,Plan a){
         if(urgent())return false;
-        if(allowFork()&&!a.provisional&&a.useJunction()&&!ready(a))a.provisional=false;
-        if(a.provisional||!job.opt.turn||!owned.empty()){
+        if(!job.opt.turn||!owned.empty()){
             if(!ready(a)){report("Нужен обзор дороги и выхода");return false;}
         }else{
             if(!started)started=now();
@@ -1066,7 +1193,7 @@ struct Session{
                 a=high;accepted=-2;
                 if(school&&!cameraFrozen)cameraView=CameraSchool::encode(top,a);
             }
-            if(!turns&&!accepted&&zoom==0&&(!ready(a)||(!shared&&!a.provisional&&a.score<225&&!knownView(a.signature())))){
+            if(!turns&&!accepted&&zoom==0&&(!ready(a)||(!shared&&a.score<225&&!knownView(a.signature())))){
                 move(0,0,-3);accepted=-1;
                 return false;
             }
@@ -1105,12 +1232,41 @@ struct Session{
             bool edge=clipped(a)||cramped(a)||a.sites({},{},job.opt.infinite).size()<5;
             auto viewScore=[&](const Plan& p){
                 auto options=p.sites({},{},job.opt.infinite);
-                int guard=0;
-                for(auto q:options)guard+=p.defenseTier(q,{})>0;
-                return p.score+(knownView(p.signature())?32:0)+std::min(guard,6)*17+std::min(12,int(options.size()))*4
+                int guard=0,bend=0;
+                for(auto q:options)if(p.defenseTier(q,{})>0){
+                    ++guard;bend=std::max(bend,p.bendCoverage(q));
+                }
+                return p.score+bend*9+(knownView(p.signature())?32:0)+std::min(guard,6)*17+std::min(12,int(options.size()))*4
                     -(guard<2?110:0)-(options.size()<5?90:0);
             };
-            if(!shared&&!a.provisional&&!a.ring&&!knownView(a.signature())&&(edge||a.score<320||a.forks.empty()||a.entries()==0)){
+            // A single short comparison on a cramped shared opening. Never
+            // rotate away from an established formation or interrupt a vote.
+            if(shared&&!comparedEdge&&!a.ring&&edge&&!knownView(a.signature())&&
+               !deployedCount()&&!pending&&!receipt&&!urgent()){
+                comparedEdge=true;
+                int dx=32;
+                for(auto& gate:a.gates)if(gate.exit){dx=gate.center.x<160?-32:32;break;}
+                auto clean=read();
+                if(!board(clean)||vote(clean)||panel(clean).open||placed(clean).limit>0||
+                   outcome(clean).state!=Outcome::unknown||urgent())return false;
+                move(dx,0);
+                auto nextView=read(70);
+                if(!board(nextView)||vote(nextView)||panel(nextView).open||placed(nextView).limit>0||
+                   outcome(nextView).state!=Outcome::unknown||urgent())return false;
+                auto candidate=viewOf(nextView);
+                if(ready(candidate)&&viewScore(candidate)>viewScore(a)+6){
+                    a=candidate;
+                    report("Endless · выбрал соседний ракурс у выхода");
+                }else{
+                    move(-dx,0);
+                    auto restored=read(95);
+                    if(!board(restored)||vote(restored)||panel(restored).open||placed(restored).limit>0||
+                       outcome(restored).state!=Outcome::unknown)return false;
+                    a=viewOf(restored);
+                    if(!ready(a))return false;
+                }
+            }
+            if(!shared&&!a.ring&&!knownView(a.signature())&&(edge||a.score<320||a.forks.empty()||a.entries()==0)){
                 int best=0,current=0;Plan chosen=a;
                 for(int pos:{1,-1,2,-2}){
                     if(shared&&current!=0)break;
@@ -1151,7 +1307,7 @@ struct Session{
             if(job.opt.turn&&owned.empty()&&!urgent())move(54,0);
             return false;
         }
-        if(!a.matches(verify,job.opt.infinite)||!ready(verify)){
+        if(!a.sameExitLane(verify)||!ready(verify)){
             if(++badViews>=3&&job.opt.turn&&owned.empty()){
                 failure("Неустойчивый ракурс · сдвигаю камеру",check);
                 move(44,0);badViews=0;
@@ -1162,24 +1318,26 @@ struct Session{
             auto confirm=read(105);
             if(!board(confirm)||vote(confirm)||outcome(confirm).state!=Outcome::unknown)return false;
             auto recheck=analyze(confirm,model,true);
-            if(recheck.ring&&ready(recheck)&&a.matches(recheck,true)){verify=recheck;check=confirm;}
+            if(recheck.ring&&ready(recheck)&&a.sameExitLane(recheck)){verify=recheck;check=confirm;}
         }
         lockedRoad=verify.road.clone();lastLock=now();
         if(school&&!cameraFrozen){
             finalViewKey=CameraSchool::encode(check,verify);cameraView.clear();
         }
         geometry.lock(check,verify,now());fromMemory=false;plan=verify;accepted=1;empty=0;
-        if(!plan.provisional&&knownView(plan.signature()))report("Знакомый ракурс · перепроверяю точки успешных матчей");
+        if(owned.empty()&&started>0)report("Выход и дорога совпали на двух кадрах · "+
+            std::to_string(cvRound((now()-started)*1000))+" мс · без выхода "+
+            std::to_string(exitScans)+" проверок · шагов "+std::to_string(scoutSteps));
+        if(plan.exits()&&knownView(plan.signature()))report("Знакомый ракурс · перепроверяю точки успешных матчей");
         if(!lastBuy)lastBuy=now();
-        if(plan.provisional)report("Временная защита у развилки · выход не подтверждён");
-        else report(string(plan.ring?"Endless · схема кольца подтверждена · выходов ":"Обзор подтверждён · выходов ")+std::to_string(plan.exits())+" · входов "+std::to_string(plan.entries())+
+        report(string(plan.ring?"Endless · схема кольца подтверждена · выходов ":"Обзор подтверждён · выходов ")+std::to_string(plan.exits())+" · входов "+std::to_string(plan.entries())+
                " · развилок "+std::to_string(plan.forks.size())+" · "+io.backend());
         (void)frame;
         return true;
     }
     bool panelGone(const Mat& f){
         if(panel(f).open||panel(read(95)).open)return false;
-        panelIndex=-1;closeAfter=0;closeFailures=0;closing=chain=recheckFunds=false;
+        panelIndex=-1;closeAfter=0;closeFailures=fundsRetry=0;closing=chain=recheckFunds=false;
         return true;
     }
     void close(){
@@ -1286,11 +1444,11 @@ struct Session{
             }
             f=clean;before=retry;
         }
-        unit.noOffer=0;
         int cash=balance(f);
         int repeatedPrice=0;
         // Re-read the actual balance and quote before caching an unaffordable upgrade.
-        if(cash<0||before.price<0||cash<before.price){
+        if(cash<0||before.price<=0||cash<before.price){
+            if(before.buy.x&&before.price<=0)io.aim({160,33});
             auto second=read(160);auto offer=panel(second);
             if(!offer.offer&&before.price<0&&layout&&priceLayout(second,offer)&&unit.identifies(offer))
                 offer.offer=true;
@@ -1305,9 +1463,11 @@ struct Session{
             if(offer.price==before.price&&offer.price>0)repeatedPrice=offer.price;
             if(offer.price>0)before.price=offer.price;
         }
+        if(before.price>0||!before.buy.x)unit.noOffer=0;
         auto defer=[&](int value,int price){
+            recheckFunds=true;
             if(value<0){
-                recheckFunds=true;unit.price=0;unit.priceUntil=0;unit.next=now()+.65;
+                unit.price=0;unit.priceUntil=0;unit.next=now()+.65;
                 report("Баланс не распознан · проверю повторно");
             }else{
                 bool consistent=price>0&&price==repeatedPrice;
@@ -1322,8 +1482,10 @@ struct Session{
             defer(cash,before.price);return;
         }
         if(before.buy.x&&before.price<=0){
-            unit.next=now()+3.;unit.noOffer++;buildNext=true;
-            report("Цена на боковой панели не подтверждена · проверю карточки");
+            int delay=unit.deferUnreadable(now());buildNext=true;
+            string msg="Цена на боковой панели не подтверждена · юнит "+std::to_string(idx+1)+
+                " · отложен на "+std::to_string(delay)+" с";
+            if(unit.noOffer==2)failure(msg,f);else report(msg);
             close();return;
         }
         io.aim(panelPoint(f,before,{253,127}));
@@ -1351,6 +1513,10 @@ struct Session{
         }
         int cost=std::max(before.price,active.price);
         repeatedPrice=before.price==active.price?cost:0;
+        if(before.buy.x&&repeatedPrice<=0){
+            unit.next=now()+1;buildNext=true;
+            report("Боковая панель · перепроверю цену без наведения");close();return;
+        }
         if(cost<=0&&(!active.offer||!before.offer)){
             unit.next=now()+1;report("Перепроверю кнопку улучшения");close();return;
         }
@@ -1373,6 +1539,8 @@ struct Session{
             if(now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
                 auto visibleDeck=cards(hovered);
                 int candidate=betterBuild(visibleDeck,cash,cost,unit);
+                if(candidate>=0&&job.opt.infinite&&deployedCount()>=3&&cost>0&&
+                   cash>=cost+visibleDeck[candidate].cost)candidate=-1;
                 if(candidate>=0&&!plan.sites(owned,failed,job.opt.infinite,true).empty()){
                     recommended=visibleDeck[candidate].x;
                     unit.next=now()+2;buildNext=true;
@@ -1513,10 +1681,14 @@ struct Session{
         if(attempt&&fieldModel&&job.opt.learn&&receipt&&receipt->site==q&&!receipt->marked&&
            attempt->site==q&&attempt->slot==card.x&&!after.empty()&&
            (receipt->stars>=2||(receipt->debits>=2&&std::abs(receipt->cash-balance(after)-card.cost)<=card.cost/10)))
+        {
+            if(job.opt.infinite&&school&&deployedCount()<3)
+                firstSpots.push_back(StrongOpenings::encode(q,attempt->x));
             fieldModel->sample(*attempt,true,after);
+        }
         attempt.reset();
         recovery.success(now());
-        pending.reset();cancelTries=0;receipt.reset();badViews=0;
+        pending.reset();cancelTries=0;receipt.reset();badViews=openingVetoes=0;
         auto& s=slots[card.x];
         s.made++;s.miss=0;s.next=0;
         if(history.preference>=0&&history.executed<0)history.executed=0;
@@ -1580,10 +1752,13 @@ struct Session{
         io.aim({160,33});base=read(first?65:150);
         if(!validSelection(base))return;
         auto check=viewOf(base);
+        if(owned.empty()&&!plan.sameExitLane(check)){
+            accepted=-2;deferSelection("перед первой покупкой выход или дорога изменились",base);return;
+        }
         bool fixedBefore=fixedScene(base,check);
         Mat currentRoad=check.road,currentBlocked=check.blocked;
         auto surface=scaled(base);
-        if(!plan.matches(check,job.opt.infinite)&&fixedBefore)check=geometry.layout;
+        if(!owned.empty()&&!plan.matches(check,job.opt.infinite)&&fixedBefore)check=geometry.layout;
         if(!plan.matches(check,job.opt.infinite)){
             deferSelection("изменились ориентиры выхода",base);return;
         }
@@ -1601,11 +1776,23 @@ struct Session{
             return field::Observation{scene->frame,scene->input(q),q,card.x,card.cost,
                 job.opt.infinite?-1:100*job.opt.world+job.opt.level};
         };
-        if(const auto* view=check.provisional?nullptr:knownView(check.signature())){
+        if(const auto* view=knownView(check.signature())){
             std::stable_partition(sites.begin(),sites.end(),[&](P p){return near(p,view->sites,6);});
-        }else if(!plan.provisional&&memory.pose==plan.signature()){
+        }else if(plan.exits()&&memory.pose==plan.signature()){
             std::stable_partition(sites.begin(),sites.end(),[&](P p){return near(p,memory.spots,6);});
         }
+        auto openingReady=[&](const Mat& f,const Plan& current){
+            if(!owned.empty())return true;
+            if(check.sameExitLane(current)){
+                std::erase_if(sites,[&](P q){
+                    return !plan.openingSite(q,check)||!check.openingSite(q,current)||
+                           current.blocked.at<uchar>(q);
+                });
+                if(!sites.empty())return true;
+            }
+            accepted=-2;deferSelection("выход или место скрылось перед выбором",f);
+            return false;
+        };
         // Avoid toggling off an active preview after a missed Placed reading.
         bool resume=unseen>0&&followsCursor();
         if(resume){
@@ -1615,12 +1802,14 @@ struct Session{
                !board(activeFrame)||panel(activeFrame).open||vote(activeFrame)||outcome(activeFrame).state!=Outcome::unknown){
                 report("Активная постановка без привязки · ожидаю снятия выбора");return;
             }
+            if(owned.empty()&&!openingReady(activeFrame,viewOf(activeFrame)))return;
             selectionCash=balance(activeFrame);selectionTime=now();
             pending=card;cancelTries=0;
         }else{
             auto fresh=read(crowded?55:90);
             if(!validSelection(fresh)||urgent())return;
             auto currentView=viewOf(fresh);
+            if(!openingReady(fresh,currentView))return;
             if(!check.matches(currentView,job.opt.infinite)&&!fixedScene(fresh,currentView)){
                 deferSelection("ракурс изменился перед кликом",fresh);return;
             }
@@ -1632,7 +1821,7 @@ struct Session{
             io.press(key);pending=recent=card;recentAt=now();cancelTries=0;
             report("Клик по карточке $"+std::to_string(card.cost)+" · портрет "+std::to_string(key.x)+","+std::to_string(key.y));
         }
-        auto chosen=read(shared?130:175);
+        auto chosen=read(crowded?110:shared?130:175);
         auto count=placed(chosen);
         if(count.limit>0&&count==placed(read(60))){
             slot.update(count);
@@ -1645,14 +1834,24 @@ struct Session{
             auto offset=size_t(slot.miss)%sites.size();
             std::rotate(sites.begin(),sites.begin()+offset,sites.end());
         }
+        if(scene&&school&&job.opt.infinite&&job.opt.learn&&owned.size()<3&&slot.miss==0&&
+           check.sameExitLane(plan)){
+            if(int wave=school->openings.prefer(*scene,sites))
+                report("Endless · подсказка по дороге и выходу из боя до волны "+std::to_string(wave));
+        }
         // Preserve the exit priority after model ranking, memory and retry rotation.
         std::stable_sort(sites.begin(),sites.end(),[&](P l,P r){
             auto rank=[&](P p){
                 int tier=check.defenseTier(p,owned);
-                return 2*tier+int(!scene&&!owned.empty()&&near(p,owned,22));
+                // Within the same coverage tier, break ties in favour of
+                // a compact opening. Never displace a higher-priority lane.
+                bool compact=job.opt.infinite&&check.exits()==1&&owned.size()<3&&
+                             !check.ring&&slot.miss==0;
+                return 2*tier+int((!scene||compact)&&!owned.empty()&&near(p,owned,22));
             };
             return rank(l)>rank(r);
         });
+        const double probeStart=now();
         int probes=0;
         for(int i=0;i<int(sites.size())&&probes<(shared&&reds&&!deployedCount()?4:recovery.budget(shared,seen));i++){
             if(urgent())return;
@@ -1665,8 +1864,8 @@ struct Session{
                     if(low(c)<32||peak(c)>=42||peak(c)-low(c)>8)continue;
                 }
             }
-            if(shared&&probes&&now()-selectionTime>(crowded?.70:1.0))break;
-            ++probes;io.aim(q);auto a=read(120);
+            if(shared&&probes&&(now()-probeStart>(crowded?.50:.85)||now()-selectionTime>1.45))break;
+            ++probes;io.aim(q);auto a=read(crowded?95:120);
             auto safe=[&]{return board(a)&&!panel(a).open&&!vote(a)&&outcome(a).state==Outcome::unknown;};
             if(!safe())return;
             auto hint=inspectSite(base,a,q);
@@ -1726,20 +1925,50 @@ struct Session{
                 if(value>=0)cash=value;
                 second=inspectSite(base,b,q);confirmedCount=placed(b);
             }
-            if(!verified(hint,second,active,confirmedCount)||(check.provisional&&(!positive(hint)||!positive(second)))){
+            if(!verified(hint,second,active,confirmedCount)){
                 ++unstable;
                 reject(q,second==Hint::blocked?12:8);continue;
             }
             auto finalView=viewOf(b);
-            if(check.conflictsWith(finalView)||(check.provisional&&(!near(q,check.defenseForks,24)||
-               finalView.roof||!previewStill(base,a,b,q)))){
-                report("Позиция не подтверждена · перепроверяю поле");
-                reject(q,9);finishSelection();return;
+            bool conflict=check.conflictsWith(finalView)||finalView.conflictsWith(check);
+            bool lost=owned.empty()&&!check.openingSite(q,finalView);
+            bool covered=false;
+            if(lost&&!conflict&&!finalView.roof&&positive(hint)&&positive(second)&&
+               now()-selectionTime<4&&previewStill(base,a,b,q)){
+                auto earlier=viewOf(a);
+                auto validGate=[&](const Plan& p){
+                    if(p.roof||p.conflictsWith(check)||check.conflictsWith(p))return false;
+                    return check.openingSite(q,p)||compatibleTarget(check,p,q)||
+                        anchoredPreview(check,p,base,a,b,q);
+                };
+                covered=validGate(earlier)&&validGate(finalView);
             }
-            if(!check.matches(finalView,job.opt.infinite)&&!check.provisional){
+            if(conflict||finalView.roof||(lost&&!covered)){
+                string why=conflict?"вход противоречит выходу":finalView.roof?"камера направлена вверх":
+                    finalView.exits()?"смещение или подмена нужного выхода":"выход скрыт, фон или метки не подтверждены";
+                report("Позиция отклонена · "+why+" · "+std::to_string(q.x)+","+std::to_string(q.y));
+                if(job.opt.diagnostics&&!memory.file.empty()&&now()-lastVetoImage>=5){
+                    lastVetoImage=now();
+                    auto dir=memory.file.parent_path()/"diagnostics"/"preview";
+                    int pair=2*(vetoPair++%6);
+                    if(!saveFailure(dir,job.opt.slot,pair,"До выбора · "+why,base)||
+                       !saveFailure(dir,job.opt.slot,pair+1,"Силуэт · "+why,b))
+                        report("Не удалось сохранить пару кадров постановки");
+                }
+                reject(q,40);recovery.failed();
+                if(owned.empty()){
+                    ++badViews;++openingVetoes;
+                    if(openingVetoes<2&&!conflict&&!finalView.roof&&!urgent()&&
+                       now()-selectionTime<(crowded?.62:1.))continue;
+                    if(openingVetoes>=2&&job.opt.turn)report("Две отмены постановки · проверю другой сектор");
+                }
+                finishSelection();return;
+            }
+            if(covered)report("Силуэт · прежний выход подтверждён на двух кадрах по дороге и фону");
+            if(!covered&&!check.matches(finalView,job.opt.infinite)){
                 bool fixed=positive(hint)&&positive(second)&&now()-selectionTime<5&&
                     fixedBefore&&geometry.usable(a,finalView,now(),q)&&geometry.usable(b,finalView,now(),q);
-                bool still=!fixed&&positive(hint)&&positive(second)&&now()-selectionTime<5&&
+                bool still=!owned.empty()&&!fixed&&positive(hint)&&positive(second)&&now()-selectionTime<5&&
                     check.exits()&&!finalView.roof&&previewStill(base,a,b,q);
                 if(!fixed&&!still&&!anchoredPreview(check,finalView,base,a,b,q)){
                     ++badViews;
@@ -1758,7 +1987,7 @@ struct Session{
                 " · $"+std::to_string(card.cost)+" · "+std::to_string(q.x)+","+std::to_string(q.y));
             for(int ms:{125,140,225,320}){
                 if(shared&&urgent())break;
-                if(crowded&&ms>125&&receipt->debits==0&&receipt->stars==0)break;
+                if(crowded&&ms>140)break;
                 if(shared&&ms>140&&((!receipt->debits&&!receipt->stars)||ms>225))break;
                 auto f=read(ms);int after=balance(f);
                 if(outcome(f).state!=Outcome::unknown)return;
@@ -1861,6 +2090,8 @@ struct Session{
     }
     bool crowded=false;
     std::function<bool()> urgent=[](){return false;};
+    std::function<bool()> waitingDisconnect=[](){return false;};
+    double faultConfirmed=0;
     double resultAt=0,stalledAt=0;
     int recoveryChecks=0;
     void stalledReplay(const Mat& frame){
@@ -1932,7 +2163,7 @@ struct Session{
     } ret;
     void newConnection(){
         // Never attach a purchase, vote or walking reward to another server.
-        reset();lastWalk={};approachMemory={};navBefore.release();memory.awaiting=false;memory.save();
+        reset();contributors={};chatClicks=0;chatDue=0;lastWalk={};approachMemory={};navBefore.release();memory.awaiting=false;memory.save();
         startClickAt=cardSince=cardLast=lostLobby=nextLobbyDiagnostic=0;
         backAway=recentPanel=popupDue=0;panelRepeats=panelZone=popupTries=0;
         route.clear();route.joining=true;
@@ -2164,24 +2395,143 @@ struct Session{
     bool tryLegRestart(const Mat& small,const Mat& m){
         auto& n=route;
         if(!managedLobby()||!n.expired(now())||n.starts||n.loading||closeSent||
-           now()<n.retryClose||urgent()||!lobby::hud(small)||!lobby::hud(m)||
-           lobby::startButton(small).x||lobby::startButton(m).x)return false;
+           now()<n.retryClose||urgent()||!lobby::hud(small)||!lobby::hud(m))return false;
+        bool wrong=job.opt.infinite&&n.stillWrong(small,m,now());
+        if(!wrong&&(lobby::startButton(small).x||lobby::startButton(m).x))return false;
+        if(waitingDisconnect()){
+            report("RAM · пропускаю вперёд окно с отключением");n.retryClose=now()+1;return false;
+        }
         auto last=read(90);
         if(last.empty()||urgent()||lobby::popup(last).x||home::fault(last)||
            healthPercent(last)>=0||balance(last)>=0||panel(last).open||
            outcome(last).state!=Outcome::unknown||vote(last))return false;
         auto fresh=lobby::normalize(last);
-        if(!lobby::hud(fresh)||lobby::startButton(fresh).x||
-           lobby::floorZone(fresh)!=lobby::floorZone(m)||urgent())return false;
+        if(!lobby::hud(fresh)||(wrong?!n.stillWrong(m,fresh,now()):bool(lobby::startButton(fresh).x))||
+           lobby::floorZone(fresh)!=lobby::floorZone(m)||urgent()||waitingDisconnect())return false;
+        // The last pre-close frame may be the first unobstructed view.
+        // Re-evaluate the pair without acting on a single newly visible sign.
+        if(!wrong&&job.opt.infinite&&n.zone==lobby::snow){
+            auto a=lobby::winterSign(m),b=lobby::winterSign(fresh);
+            if(a.x<0||b.x<0||std::abs(a.x-b.x)>10||std::abs(a.width-b.width)>7||
+               !lobby::outdoors(m)||!lobby::outdoors(fresh))b={};
+            auto at=n.local(fresh,lobby::describe(fresh));
+            if(at.side)b={};
+            auto finalView=lobby::WinterView::see(m,fresh,at,b,n.winter.locked());
+            if(!finalView.stable||at.start.x)return false;
+            n.stairs.observe(finalView,now());
+            if(!n.expired(now()))return false;
+        }
         if(job.closeFault(job.window)){
+            finishLeg(n.zone,false);
             closeSent=now();next=closeSent+.45;
             failure("RAM · 180 с в лобби · перезапуск застрявшего окна PID "+std::to_string(job.window.pid),last,true);
             return true;
         }
-        n.retryClose=now()+2;
+        n.retryClose=now()+7;
         report("RAM · 180 с в лобби · закрытие отложено, проверяю менеджер, очередь и лимит");
         return false;
     }
+    // The snow controller is the sole source of motion from arrival until
+    // the indoor transition. Never fall through to the generic plaza policy.
+    bool driveWinter(const Mat& frame,const string& desc,const lobby::Landmark& at,
+                     lobby::WinterView view){
+        auto& n=route;auto& state=n.winter;
+        if(urgent())return true;
+        if(n.loading||n.exitStep||n.starts){next=now()+.22;return true;}
+        auto t=now();
+        bool wrong=at.cue==lobby::wrongPad||at.cue==lobby::avoid||n.rejectedView(desc);
+        if(wrong&&view.gate&&!view.text&&!state.locked()){view.gate=false;view.x=-1;}
+        auto pupil=n.pupil;
+        pupil.seed=std::max(0,job.opt.slot-1);
+        lobby::WinterRoute::Step hint;
+        if(!state.locked()&&view.clear&&view.stable&&!view.returning&&!view.blue&&
+           !view.crate&&view.x<0&&!wrong&&!view.stairSideKey&&n.school&&
+           t>=n.escapeUntil&&!state.attempt){
+            auto& memory=n.school->tracks;
+            auto safe=[&](int mask){
+                return lobby::Tracks::legal(mask)&&!memory.blocked(lobby::snow,mask,desc)&&
+                    (!(mask&1)||view.tree<0||std::abs(view.tree-200)>50);
+            };
+            // Share only the next step from an actual transition. Compare the
+            // scenery again before every subsequent action, also for a peer.
+            auto match=pupil;
+            auto step=n.views.current==desc&&n.canReplay(at)?n.school->demos.squareHint(match,n.views):nullptr;
+            if(step&&!step->mask&&(step->dx||step->dy||step->wheel)&&!match.tentative){
+                hint={0,0,"камера учителя по текущему виду"};
+                hint.dx=step->dx;hint.dy=step->dy;hint.wheel=step->wheel;
+                pupil=match;hint.clip=pupil.clip;hint.sequence=true;
+            }else if(step&&safe(step->mask)&&!step->dx&&!step->dy&&!step->wheel){
+                hint={step->mask,std::min(match.tentative?125:190,step->ms),"серия кадров учителя"};
+                pupil=match;hint.clip=pupil.clip;hint.sequence=true;
+            }else if(auto e=memory.suggestion(lobby::snow,desc,n.priorView);e&&safe(e->mask)){
+                hint={e->mask,std::min(190,e->ms),"проверенный шаг на площади"};
+            }else if(n.canReplay(at)){
+                if(auto s=n.school->demos.predict(pupil,lobby::snow,desc,true)){
+                    if(s->dx||s->dy||s->wheel){
+                        hint={0,0,"камера по маршруту"};
+                        hint.dx=s->dx;hint.dy=s->dy;hint.wheel=s->wheel;
+                    }else if(safe(s->mask)){
+                        hint={s->mask,std::min(pupil.tentative?120:190,s->ms),"шаг по маршруту"};
+                    }
+                    if(hint.reason)hint.clip=pupil.clip;
+                }
+            }
+        }
+        if((hint.dx||hint.dy||hint.wheel)&&lobby::delta(desc,state.cameraView)<3)
+            hint={};
+        if(urgent())return true;
+        int previousRank=state.bestRank;
+        ++squareDecisions;
+        auto move=state.steer(view,desc,t,n.blockedMoves,wrong,hint);
+        if(state.bestRank>previousRank){
+            n.checkpoint=t;n.legMoves=0;
+            report(state.bestRank==3?"Контрольная точка · лестница Endless":"Контрольная точка · вход Endless удерживается");
+            if(lastWalk.zone==lobby::snow)gradeRoute(true,lobby::snow,true);
+        }
+        if(state.phase==lobby::WinterRoute::recover||view.returning||view.crate||
+           (!state.locked()&&(wrong||view.blue))){
+            n.segment.clear();n.outstanding={};n.priorView.clear();n.trail.clear();
+            n.views={};
+            if(state.phase==lobby::WinterRoute::recover)n.blockedMoves=0;
+            if(lastWalk.zone==lobby::snow)lastWalk={};
+            if(n.pupil.clip>=0)n.pupil.rotate();
+        }
+        if(!move.mask&&!move.dx&&!move.dy&&!move.wheel){
+            report(string("Площадь · ")+move.reason);next=t+.16;return true;
+        }
+        if(urgent())return true;
+        if(move.clip>=0)n.pupil=pupil;
+        else {n.pupil.align=true;n.pupil.previous.clear();}
+        n.before.clear();n.detourPhase=n.rescue=0;
+        string message=string("Площадь · ")+move.reason;
+        if(move.clip>=0)message+=" · учитель "+std::to_string(move.clip+1)+" · шаг "+std::to_string(pupil.index+1);
+        if(state.locked())message+=" · x="+std::to_string(state.x)+" · ширина "+std::to_string(state.width)+
+            " · пропусков "+std::to_string(state.missing);
+        if(move.mask){
+            state.cameraView.clear();state.remember(move,desc);
+            if(move.mask==1&&state.phase==lobby::WinterRoute::climb&&n.school){
+                int k=n.school->match(scaleKey(lobby::snow,frame),desc);
+                if(k>=0&&n.school->passages[k].mask==1)
+                    move.ms=std::clamp(n.school->passages[k].ms,move.ms-30,std::min(320,move.ms+30));
+            }
+            io.walk(move.mask,move.ms);
+            n.issued({move.mask,move.ms},desc);
+            if(state.phase==lobby::WinterRoute::recover||state.phase==lobby::WinterRoute::reacquire||view.returning||view.blue||view.crate)
+                n.outstanding={};
+            movedInLobby(move.mask,move.ms,desc,frame,state.locked()&&!state.missing&&!state.attempt&&!view.blue);
+            message+=" · ввод "+std::to_string(move.mask)+" · "+std::to_string(move.ms)+" мс";
+        }else{
+            io.view(move.dx,move.dy,move.wheel);state.cameraView=desc;
+            n.outstanding={};approachMemory={};
+        }
+        if(move.clip>=0)taught({move.clip,lobby::snow,0,squareDecisions});
+        state.lastMask=move.mask;
+        ++n.walks;
+        report(message);
+        next=now()+((move.mask&16)?.62:state.locked()?.105:.14);
+        return true;
+    }
+
     bool travel(const Mat& f){
         if(job.recover&&job.closeFault){
             double t=now();
@@ -2197,11 +2547,18 @@ struct Session{
                         }
                     }
                 }
-                if(!homeClose&&t-closeSent>4&&!urgent()&&home::scan(f).page==home::feed){
-                    auto again=read(120);
-                    if(!again.empty()&&!urgent()&&home::scan(again).page==home::feed&&job.closeFault(job.window)){
-                        homeClose=true;closeSent=now();next=closeSent+.5;
-                        report("RAM · после выхода открылась главная, закрываю тот же клиент");return true;
+                if(!homeClose&&t-closeSent>4&&!urgent()){
+                    bool tour=home::homeTour(f);
+                    if(tour||home::scan(f).page==home::feed){
+                        auto again=read(120);
+                        bool match=!again.empty()&&(tour?home::homeTour(again):home::scan(again).page==home::feed);
+                        if(match&&!urgent()&&(!tour||(job.confirmClose&&job.confirmClose(job.window)))&&
+                           job.closeFault(job.window)){
+                            homeClose=true;closeSent=now();next=closeSent+.5;
+                            report(tour?"RAM · подтверждена подсказка на главной, закрываю тот же клиент":
+                                        "RAM · после выхода открылась главная, закрываю тот же клиент");
+                            return true;
+                        }
                     }
                 }
                 if(t-closeSent>27){
@@ -2219,9 +2576,9 @@ struct Session{
             }
             int kind=home::fault(f);
             if(!kind&&job.opt.transit&&reconnect277(f).x)kind=77;
-            if(!kind){faultType=0;faultSince=0;}
+            if(!kind){faultType=0;faultSince=faultConfirmed=0;}
             else{
-                if(faultType!=kind){faultType=kind;faultSince=t;}
+                if(faultType!=kind){faultType=kind;faultSince=t;faultConfirmed=0;}
                 next=t+.45;
                 if(t-faultSince<1.6){
                     report("RAM · проверяю окно ошибки Roblox");return true;
@@ -2229,17 +2586,25 @@ struct Session{
                 if(urgent())return true;
                 auto last=read(95);
                 if(last.empty()||(kind==77?!reconnect277(last).x:home::fault(last)!=kind)){
-                    faultSince=0;faultType=0;return true;
+                    faultSince=faultConfirmed=0;faultType=0;return true;
                 }
                 if(urgent())return true;
+                if(!faultConfirmed){
+                    string event=reconnect277(last).x?"277":"код не прочитан";
+                    if(startClickAt&&now()-startClickAt<120)event+=" через "+std::to_string(int(now()-startClickAt))+" с после START";
+                    if(job.connectionTrace)event+=job.connectionTrace(job.window);
+                    report("RAM · отключение подтверждено, приоритет перед таймером лобби · "+event);
+                }
+                faultConfirmed=now();
                 if(job.closeFault(job.window)){
-                    closeSent=now();
+                    closeSent=now();faultConfirmed=0;
                     string detail=reconnect277(last).x?"277":"код не прочитан";
                     if(startClickAt&&now()-startClickAt<120)detail+=" через "+std::to_string(int(now()-startClickAt))+" с после START";
+                    if(job.connectionTrace)detail+=job.connectionTrace(job.window);
                     failure("RAM · подтверждена ошибка Roblox, закрываю только PID "+std::to_string(job.window.pid)+" · "+detail,last,true);
                 }else{
-                    report("RAM · закрытие отложено, проверяю очередь и доступность менеджера");
-                    next=t+2;
+                    report("RAM · отключение ожидает очередь восстановления");
+                    next=t+1;
                 }
                 return true;
             }
@@ -2298,20 +2663,20 @@ struct Session{
                 if(nav.active)report("Маршрут завершён · шагов "+std::to_string(nav.walks)+
                     " · "+std::to_string(int(now()-nav.entered))+" с · вижу меню или игровое поле");
                 else report("После переподключения найдено игровое поле или меню");
-                if(nav.zone==lobby::room&&nav.starts){gradeRoute(true);learnApproach(lobby::room);}
-                startClickAt=cardSince=cardLast=0;
+                if(nav.zone==lobby::room&&nav.starts){finishLeg(lobby::room,true);gradeRoute(true);learnApproach(lobby::room);}
+                cardSince=cardLast=0; // keep START for the first two minutes of disconnect diagnostics
                 nav.arrive(true);ret=Rejoin{};
                 return false;
             }
             if(outcome(f).state!=Outcome::unknown)return false;
             double t=now();
             if(opt.infinite&&nav.active)nav.loading=true;
-            if(managedLobby()&&stalledCard(small,t)&&t>=nav.retryClose&&!urgent()){
+            if(managedLobby()&&stalledCard(small,t)&&t>=nav.retryClose&&!urgent()&&!waitingDisconnect()){
                 auto last=read(120);
                 if(!last.empty()&&!urgent()&&loadingCard(lobby::normalize(last))&&
                    !lobby::hud(lobby::normalize(last))&&!home::fault(last)&&!closeDialog(last).x&&
                    !panel(last).open&&healthPercent(last)<0&&balance(last)<0&&
-                   !vote(last)&&outcome(last).state==Outcome::unknown&&!urgent()){
+                   !vote(last)&&outcome(last).state==Outcome::unknown&&!urgent()&&!waitingDisconnect()){
                     nav.retryClose=t+8;
                     if(job.closeFault(job.window)){
                         closeSent=now();next=closeSent+.45;
@@ -2339,6 +2704,7 @@ struct Session{
             next=now()+2;return true;
         }
         // A visible player list dims the gift and hides Christmas Lobby.
+        if(!nav.starts&&hideChat(f,true))return true;
         // Never toggle Tab blindly or click outside a verified lobby.
         P list=lobby::scoreboard(f);
         if(!list.x)listAttempts=0;
@@ -2378,7 +2744,7 @@ struct Session{
         if(!opt.infinite&&!opt.world){
             report("Выберите карту для входа из лобби");next=now()+2;return true;
         }
-        auto second=read(60);
+        auto second=read(crowded?42:60);
         if(urgent()||second.empty())return true;
         auto m=lobby::normalize(second);
         if(!lobby::hud(m)||reconnect277(second).x)return true;
@@ -2390,6 +2756,7 @@ struct Session{
         if(opt.infinite&&nav.active&&!nav.starts&&!secondStart.x&&
            lobby::Walker::obstructed(small)&&lobby::Walker::obstructed(m)&&now()>=nav.zoomDue&&!urgent()){
             nav.pupil.align=true;nav.pupil.previous.clear();nav.outstanding={};nav.rescue=0;
+            if(nav.zone==lobby::snow){nav.winter.resetSearch();lastWalk={};}
             nav.zoomDue=now()+2.5;
             if(++nav.zoomTries<=2){
                 io.view(0,0,-3);report("Endless · закрыт обзор, отдаляю камеру");
@@ -2430,7 +2797,7 @@ struct Session{
             if(old!=nav.zone&&old!=lobby::unknown){
                 bool forward=(old==lobby::plaza&&nav.zone==lobby::snow)||(old==lobby::snow&&nav.zone==lobby::room);
                 if(forward)learnApproach(old);else approachMemory={};
-                gradeRoute(forward,old);nav.pupil={};
+                finishLeg(old,forward);gradeRoute(forward,old);nav.pupil={};
                 nav.leaveZone(old,now());
                 if(nav.advanceOnce(old,now(),managedLobby())){
                     report(job.recover?"Endless · новый участок, отсчёт 180 с начат заново":"Endless · новый участок, таймер 150 с запущен заново");
@@ -2439,6 +2806,8 @@ struct Session{
             if(nav.zone!=old)report(string("Навигация · подтверждена локация · ")+
                 (nav.zone==lobby::room?"зал Endless":nav.zone==lobby::snow?"зимняя площадь":"основное лобби"));
         }
+        if(opt.infinite&&!nav.loading&&!secondStart.x&&lobby::delta(desc,lobby::describe(small))<18)
+            nav.views.observe(nav.zone,desc);
         auto at=opt.infinite?nav.local(m,desc):lobby::inspectLobby(m,desc,false);
         bool door=false;
         if(opt.infinite&&nav.zone==lobby::plaza&&!nav.loading&&!at.start.x){
@@ -2457,6 +2826,18 @@ struct Session{
                 else nav.entranceProgress(sign.width,now());
             }
         }
+        lobby::WinterView winterView;
+        if(opt.infinite&&nav.zone==lobby::snow&&!nav.loading&&!at.start.x&&!nav.exitStep){
+            winterView=lobby::WinterView::see(small,m,at,sign,nav.winter.locked());
+            nav.stairs.observe(winterView,now());
+            if(nav.approachingSteps(now())&&now()>=nav.stairs.reportDue&&
+               ((managedLobby()&&nav.lobbySince&&now()-nav.lobbySince>=180)||
+                (opt.rejoin&&nav.entered&&now()-nav.entered>150))){
+                nav.stairs.reportDue=now()+12;
+                report(winterView.atSteps()?"Endless · у лестницы, продолжаю подъём без перезапуска":
+                       "Endless · сближение с входом, откладываю сброс маршрута");
+            }
+        }
         if(managedLobby()){
             if(!nav.lobbySince){nav.lobbySince=now();report("RAM · на переход из лобби отведено 180 с");}
             if(tryLegRestart(small,m))return true;
@@ -2470,13 +2851,13 @@ struct Session{
             if(!nav.active&&!nav.entered)nav.entered=t;
             // Do not quit a live game, a queue or a teleport. Require sustained
             // lobby HUD, an expired route budget and no START in either frame.
-            if(nav.entered&&t-nav.entered>150&&t>=ret.escDue&&
+            if(nav.entered&&t-nav.entered>150&&t>=ret.escDue&&!(opt.infinite&&nav.approachingSteps(t))&&
                !nav.starts&&!at.start.x&&
                healthPercent(second)<0&&balance(second)<0&&outcome(second).state==Outcome::unknown&&
                !panel(second).open&&!urgent()){
                 if(opt.infinite){
-                    gradeRoute(false);nav.pupil.rotate();nav.pupil.progress=0;
-                    nav.newLeg();nav.entered=t;nav.walks=nav.search=0;nav.before.clear();
+                    finishLeg(nav.zone,false);gradeRoute(false);nav.pupil.rotate();nav.pupil.progress=0;
+                    nav.newLeg();nav.winter.resetSearch();nav.entered=t;nav.walks=nav.search=0;nav.before.clear();
                     failure("Endless · 150 с без перехода, меняю маршрут без выхода из Roblox",second,true);
                     next=t+.3;return true;
                 }
@@ -2499,8 +2880,12 @@ struct Session{
                 io.walk(cmd.mask,cmd.ms);nav.issued(cmd,desc);
                 report(string("Endless · ")+cmd.reason);next=now()+.22;return true;
             }
-            if(auto cmd=nav.shopGuard(small,m,desc,now());cmd.mask){
-                gradeRoute(false);
+            if(nav.zone==lobby::snow&&(sign.x>=0||winterView.atSteps()||nav.winter.locked())){
+                nav.bypassTurn=0;
+                nav.lastApproach=desc;
+            }else if(auto cmd=nav.shopGuard(small,m,desc,now());cmd.mask){
+                if(nav.zone==lobby::snow)lastWalk={};
+                else gradeRoute(false);
                 io.walk(cmd.mask,cmd.ms);nav.issued(cmd,desc);
                 report(string("Endless · ")+cmd.reason);next=now()+.22;return true;
             }
@@ -2518,9 +2903,16 @@ struct Session{
                 report("Площадка другого режима · проверьте окно");next=now()+2;return true;
             }
             if(decision==lobby::QueueDecision::leave){
+                // If the wrong pad immediately catches us, finish the sidestep
+                // instead of resetting exitStep on each new START button.
+                if(nav.repeatedQueue(now())&&nav.exitStep==3&&now()<nav.exitExpiry){
+                    auto escape=nav.leavePad();
+                    io.walk(escape.mask,escape.ms);nav.issued(escape,desc);
+                    report(escape.reason);next=now()+.25;return true;
+                }
                 nav.startDue=now()+3;nav.starts=0;nav.before.clear();
                 io.press({178,at.start.y});
-                gradeRoute(false);nav.rejected(desc);
+                finishLeg(nav.zone,false);gradeRoute(false);nav.rejected(desc);
                 report("Endless · нажал EXIT, проверю выход и сменю направление");
                 backAway=0;next=now()+.5;return true;
             }
@@ -2540,6 +2932,8 @@ struct Session{
         }
         if(nav.starts){nav.starts=0;nav.walks=0;nav.search=0;}
         if(urgent())return true;
+        if(opt.infinite&&nav.zone==lobby::snow)
+            return driveWinter(second,desc,at,winterView);
         {
             lobby::Walker::Action move{};
             if(nav.escapeWall(small,m,move)){
@@ -2553,7 +2947,7 @@ struct Session{
             at={nav.zone,-1};
         if(opt.infinite&&!urgent()&&nav.zone!=lobby::unknown&&
            !nav.loading&&at.cue!=lobby::wrongPad&&at.cue!=lobby::avoid&&at.scene!=lobby::inside){
-            int side=nav.zone==lobby::snow?lobby::Walker::snowSteps(m):0;
+            int side=0;
             int marker=at.foot?4:side?3:at.cue==lobby::entrance?2:at.cue==lobby::approach?1:0;
             if(marker&&nav.landmark!=marker){
                 nav.landmark=marker;nav.pupil.align=true;
@@ -2562,27 +2956,6 @@ struct Session{
             if(auto cmd=nav.unstick(side);cmd.mask){
                 io.walk(cmd.mask,cmd.ms);nav.issued(cmd,desc);report(string("Endless · ")+cmd.reason);
                 next=now()+((cmd.mask&16)?.62:.16);return true;
-            }
-        }
-        if(opt.infinite&&!nav.loading&&!nav.exitStep&&!nav.rescue&&!nav.starts&&
-           !at.start.x&&nav.zone==lobby::snow&&now()>=nav.escapeUntil&&!urgent()){
-            if(sign.x>=0){
-                auto cmd=nav.signedDoor(sign.x,sign.width);
-                nav.pupil.align=true;nav.before.clear();nav.detourPhase=0;
-                io.walk(cmd.mask,cmd.ms);nav.issued(cmd,desc);++nav.walks;
-                movedInLobby(cmd.mask,cmd.ms,desc,second,true);
-                report(string(cmd.reason)+" · x="+std::to_string(sign.x)+" · ширина "+std::to_string(sign.width));
-                next=now()+.14;return true;
-            }
-            if(!at.side&&at.cue!=lobby::entrance&&now()>=nav.treeDue&&nav.treeMoves<3){
-                int side=lobby::treeBypass(m);
-                if(side&&side==lobby::treeBypass(small)){
-                    nav.pupil.align=true;nav.before.clear();nav.detourPhase=0;
-                    nav.treeDue=now()+5;++nav.treeMoves;
-                    io.walk(side,225);nav.issued({side,225},desc);++nav.walks;
-                    report(side==8?"Ёлка · обхожу справа по снегу":"Ёлка · обхожу слева по снегу");
-                    next=now()+.2;return true;
-                }
             }
         }
         if(at.scene==lobby::inside){
@@ -2624,11 +2997,12 @@ struct Session{
             int d=at.x-200;
             int mask=std::abs(d)<=21?1:d<0?2:8;
             int duration=mask==1?205:std::clamp(std::abs(d)*3,65,155);
+            if(mask==1&&std::abs(d)<=14&&at.width>0&&at.width<60&&nav.lastKeys==1&&
+               !nav.doorFlat&&!nav.stillCount&&!nav.blockedMoves)duration=255;
             bool usedTeacher=false;
             if(mask==1&&nav.canReplay(at)){
                 if(auto hit=nav.school->demos.approachStep(nav.pupil,nav.zone,desc,true)){
                     duration=std::clamp(hit->ms,90,220);usedTeacher=true;
-                    lastWalk={nav.pupil.clip,nav.zone,now()+12};
                 }
             }
             if(mask==1&&nav.school&&!usedTeacher){
@@ -2636,14 +3010,13 @@ struct Session{
                 if(k>=0)duration=nav.school->passages[k].ms;
             }
             io.walk(mask,duration);nav.issued({mask,duration},desc);++nav.walks;
+            if(usedTeacher)taught({nav.pupil.clip,nav.zone,now()+12});
             movedInLobby(mask,duration,desc,second,true);
             report((usedTeacher?"Учитель · маршрут "+std::to_string(nav.pupil.clip+1)+" · ":string{})+"Christmas Lobby · удерживаю дверь x="+std::to_string(at.x)+(mask==1?" · вперёд":" · выравниваюсь"));
             next=now()+.12;return true;
         }
         if(opt.infinite&&change<10&&at.cue!=lobby::avoid&&at.cue!=lobby::wrongPad&&!at.side){
             int rank=nav.zone==lobby::plaza&&door?1:
-                nav.zone==lobby::snow&&at.cue==lobby::entrance?3:
-                nav.zone==lobby::snow&&at.cue==lobby::approach?2:
                 nav.zone==lobby::room&&at.foot?4:0;
             if(nav.checkpointSeen(rank)){
                 nav.noGain=0;nav.legMoves=0;nav.checkpoint=now();
@@ -2698,7 +3071,7 @@ struct Session{
                     int length=pupil.tentative?std::min(step->ms,120):step->ms;
                     io.walk(step->mask,length);
                     movedInLobby(step->mask,length,desc,second,!camera&&!pupil.tentative);
-                    lastWalk={pupil.clip,nav.zone,now()+12};
+                    taught({pupil.clip,nav.zone,now()+12});
                     if(!camera)nav.issued({step->mask,length},desc);
                     if(!pupil.stuck&&!pupil.tentative){nav.checkpoint=now();nav.legMoves=0;}
                 }
@@ -2724,6 +3097,7 @@ struct Session{
         if(opt.infinite&&at.cue==lobby::avoid&&lobby::mainFloor(small)){
             next=now()+.12;return true;
         }
+        nav.hallLesson=false;
         auto action=nav.planStep(at,desc,m,opt.infinite);
         if(opt.infinite&&action.mask==1&&nav.school&&at.x>=0&&std::abs(at.x-200)<38&&
            (nav.zone==lobby::snow||nav.zone==lobby::room)&&at.cue!=lobby::avoid&&at.cue!=lobby::wrongPad){
@@ -2749,6 +3123,10 @@ struct Session{
             at.scene==lobby::lift||at.scene==lobby::hall?"лифт":at.scene==lobby::plaza?"Play Here":"поиск ориентира";
         io.walk(action.mask,action.ms);
         if(opt.infinite){
+            if(nav.hallLesson){
+                taught({nav.pupil.clip,lobby::room,now()+42});
+                report("Зал · серия учителя "+std::to_string(nav.pupil.clip+1)+" · шаг "+std::to_string(nav.pupil.index+1));
+            }
             nav.issued(action,desc);nav.moved(action,desc);
             movedInLobby(action.mask,action.ms,desc,second,at.x>=0&&at.cue!=lobby::avoid&&
                          at.cue!=lobby::wrongPad&&!(action.mask&4)&&nav.stillCount<2);
@@ -2765,6 +3143,28 @@ struct Session{
     }
     double lastBoardCheck=-100;
     int waitCash=0;
+    double chatDue=0;
+    int chatClicks=0;
+    bool hideChat(const Mat& frame,bool lobbyView){
+        if(now()<chatDue||frame.cols<480||frame.rows<300||urgent())return false;
+        chatDue=now()+1.5;
+        auto bubble=openBubble(frame);
+        if(!bubble.x){chatClicks=0;return false;}
+        if(lobbyView&&(lobby::startButton(lobby::normalize(frame)).x||lobby::popup(frame).x))return false;
+        if(chatClicks>=2){chatDue=now()+9;return false;}
+        auto fresh=read(42);
+        if(fresh.empty()||fresh.size()!=frame.size()||openBubble(fresh)!=bubble||urgent()||
+           home::fault(fresh)||closeDialog(fresh).x||vote(fresh)||panel(fresh).open||
+           outcome(fresh).state!=Outcome::unknown||lobby::popup(fresh).x)return false;
+        if(lobbyView){
+            auto m=lobby::normalize(fresh);
+            if(!lobby::hud(m)||lobby::startButton(m).x)return false;
+        }else if(!board(fresh)||healthPercent(fresh)<=0||placed(fresh).limit>0)return false;
+        if(urgent())return false;
+        io.press({cvRound(320.*bubble.x/frame.cols),cvRound(180.*bubble.y/frame.rows)});
+        ++chatClicks;chatDue=now()+2;next=now()+.12;
+        report("Закрываю открытый чат Roblox");return true;
+    }
     void tick(){
         waitCash=0;
         next=now()+job.opt.delay*.001;
@@ -2920,8 +3320,18 @@ struct Session{
             int previous=history.wave;
             history.readWave(waveNumber(frame));
             if(previous!=history.wave)report("Волна подтверждена · "+std::to_string(history.wave));
+            if(!milestoneSaved&&school&&job.opt.learn&&cameraFrozen&&strongMatch()){
+                if(!firstSpots.empty()&&school->openings.remember(firstSpots,history.wave))
+                    report("Endless · сохранил проверенные позиции сильного старта");
+                // Record a milestone even if an unfinished run is stopped. Do not
+                // manufacture a victory or train the same movement twice.
+                if(!steps.empty()&&school->train(steps,.9))steps.clear();
+                milestoneSaved=true;
+            }
         }
         auto p=panel(frame);
+        if(!p.open&&!pending&&!receipt&&!upgradeTicket&&awaitPanel<0&&!closing&&
+           hideChat(frame,false))return;
         if(upgradeTicket){
             // The input lane has been released. Only collect evidence for the original press.
             auto ticket=*upgradeTicket;upgradeTicket.reset();
@@ -2930,10 +3340,24 @@ struct Session{
                 return;
             }
         }
-        if(closing&&recheckFunds&&p.open&&p.price>0&&p.offer&&!buildNext&&
+        if(closing&&recheckFunds&&p.open&&p.price>0&&p.offer&&!p.maximum&&fundsRetry<2&&
+           (!buildNext||closeFailures>=2)&&
            panelIndex>=0&&panelIndex<int(units.size())&&units[panelIndex].next<=now()&&
            units[panelIndex].identifies(p)&&balance(frame)>=p.price){
-            closing=recheckFunds=false;closeAfter=0;closeFailures=0;
+            auto fresh=read(70);
+            auto confirmed=panel(fresh);
+            auto& target=units[panelIndex];
+            if(!urgent()&&target.verifiedPanel&&confirmed.open&&confirmed.offer&&!confirmed.maximum&&
+               confirmed.price==p.price&&confirmed.buy==p.buy&&confirmed.level==p.level&&
+               !changedUnit(p,confirmed)&&target.identifies(confirmed)&&balance(fresh)>=p.price&&
+               board(fresh)&&!vote(fresh)&&placed(fresh).limit<0&&outcome(fresh).state==Outcome::unknown){
+                ++fundsRetry;
+                closing=recheckFunds=false;closeAfter=0;closeFailures=0;buildNext=false;
+                allowUpgrade=now()+2;
+                report("Баланс вырос · повторно подтвердил цену и юнита, проверяю улучшение");
+                upgrade(panelIndex,fresh);return;
+            }
+            if(urgent())return;
         }
         if(closing){
             if(p.open){
@@ -2961,7 +3385,7 @@ struct Session{
                 }
                 close();return;
             }
-            closing=recheckFunds=false;closeFailures=0;panelIndex=-1;closeAfter=0;chain=false;
+            closing=recheckFunds=false;closeFailures=fundsRetry=0;panelIndex=-1;closeAfter=0;chain=false;
             report("Панель закрыта");
         }
         if(awaitPanel>=0&&awaitPanel<int(units.size())){
@@ -3033,15 +3457,21 @@ struct Session{
             failure("Все известные юниты MAX · меняю обзор после шести неудачных серий",frame);
             detachView();lastReframe=now();move(42,0);accepted=-2;clearSites();recovery.success(now());return;
         }
-        if(recovery.changeView()&&owned.empty()&&job.opt.turn&&placed(frame).limit<0){
-            failure("Три неудачные серии · меняю ракурс",frame);
+        // With shared input, selection cancellation completes on a later visit.
+        if((openingVetoes>=2||recovery.changeView())&&owned.empty()&&job.opt.turn&&placed(frame).limit<0){
+            failure(openingVetoes>=2?"Две отмены постановки · меняю ракурс":"Три неудачные серии · меняю ракурс",frame);
             move(54,0);accepted=-2;badViews=0;clearSites();recovery.success(now());return;
         }
         auto live=viewOf(frame);
-        if(accepted==1&&plan.provisional&&live.exits()&&ready(live)&&
-           (owned.empty()||(!geometry.reference.empty()&&previewStill(geometry.reference,scaled(frame),scaled(frame),{-100,-100})))){
-            accepted=-2;
+        if(owned.empty()&&!live.exits()&&accepted!=1&&!live.roof){
+            ++exitScans;
+            if(now()>=scanReport){
+                report("Поиск выхода · входов "+std::to_string(live.entries())+
+                       " · покупка отложена до подтверждения выхода");
+                scanReport=now()+8;
+            }
         }
+        if(!live.exits()&&(turns||triedOverview||storyMoves||now()-started>=2.0)&&scout(frame,live))return;
         if(accepted!=1){
             int yaw=turns,pitch=learnedPitch,wheel=zoom;
             if(!newPose(frame,live)){
@@ -3051,6 +3481,7 @@ struct Session{
                 if(!board(after)||healthPercent(after)<=0||vote(after)||panel(after).open||
                    placed(after).limit>0||outcome(after).state!=Outcome::unknown||urgent())return;
                 auto arrived=viewOf(after);
+                if(!arrived.exits()&&scout(after,arrived))return;
                 if(!ready(arrived)||!newPose(after,arrived))return;
             }
             frame=read();
@@ -3155,6 +3586,17 @@ struct Session{
         for(auto c:deck)if(c.cost>0&&!slots[c.x].full()&&(!cheapestAvailable||c.cost<cheapestAvailable))
             cheapestAvailable=c.cost;
 
+        // Try each affordable unused card after establishing the opening.
+        // Never block a viable purchase to save for an unaffordable card.
+        int unused=-1;
+        if(job.opt.field&&job.opt.infinite&&deployedCount()>=2&&recovery.misses<2){
+            for(int i=0;i<int(deck.size());i++){
+                auto c=deck[i];const auto& s=slots[c.x];
+                if(c.cost<=0||c.cost>cash||s.full()||s.made||s.miss||s.next>now())continue;
+                if(unused<0||c.cost<deck[unused].cost)unused=i;
+            }
+            if(unused>=0)pick=unused;
+        }
         int target=upgradeTarget(cash);
         if(deployed&&lostUnits>0&&target<0){
             discover(frame);target=upgradeTarget(cash);
@@ -3192,13 +3634,20 @@ struct Session{
         if(job.opt.field){
             // Spending depends on a live quote, free slots and confirmed actions only.
             due=target>=0&&pick<0;
-            if(due&&quote==0&&cheapestAvailable>cash&&deployedCount()<2&&stall<4)due=false;
+            bool opening=job.opt.infinite&&deployedCount()<3&&recovery.misses<2&&
+                         cheapestAvailable>0&&plan.exits()>0;
+            if(target>=0&&pick>=0&&deployedCount()==1&&recovery.misses>=2&&
+               now()-lastProbe>8&&stall>12){
+                due=true;allowUpgrade=now()+5;
+            }
+            if(due&&quote==0&&cheapestAvailable>cash&&
+               ((deployedCount()<2&&stall<4)||(opening&&stall<12)))due=false;
             if(target>=0&&pick>=0&&!buildNext&&deployedCount()>=2){
                 int alternative=betterBuild(deck,cash,quote,units[target]);
                 bool blocked=recovery.misses>=2||slots[deck[pick].x].miss>=2;
                 bool both=quote>0&&cash>=quote+deck[pick].cost&&deployedCount()>=3;
-                bool inspect=quote==0&&now()-lastProbe>=12&&
-                    (deployedCount()>=3||stall>=10);
+                bool inspect=quote==0&&now()-lastProbe>=(crowded?8:12)&&
+                    (deployedCount()>=3||(!opening&&stall>=10));
                 due=blocked||both||inspect||(quote>0&&alternative<0);
                 if(inspect)report("Бой · проверяю стоимость улучшения установленного юнита");
                 if(both)allowUpgrade=now()+5;
@@ -3206,6 +3655,7 @@ struct Session{
                 if(blocked)allowUpgrade=now()+10;
             }
         }
+        if(unused>=0)due=false;
         if(due){preferUpgrade=false;lastProbe=now();buildNext=affordable;upgrade(target,frame);return;}
         if(pick>=0){
             auto sites=plan.sites(owned,failed,job.opt.infinite,expand);
@@ -3279,6 +3729,10 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
         auto [it,added]=schools.try_emplace(key);
         if(added){
             it->second.load(data/("camera-v1-"+key+".txt"));
+            if(o.infinite&&fieldModel){
+                it->second.openings.load(data);
+                log(o.slot,"Endless · образцов сильного старта "+std::to_string(it->second.openings.items.size()));
+            }
             it->second.importViews(o,data);
             log(0,"Знакомых ракурсов по прошлым окнам · "+std::to_string(it->second.known.views.size()));
             log(0,"Общая память камеры · "+key+" · примеров "+std::to_string(it->second.samples.size()));
@@ -3379,6 +3833,18 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
         for(size_t j=0;j<mail.size();j++)if(i!=j&&immediate(j,mail[j],t))return true;
         return false;
     };
+    // A confirmed disconnect can take the next free RAM slot. Do not
+    // interrupt a profile that already owns it or delay ordinary play.
+    if(managed)for(size_t i=0;i<sessions.size();++i)sessions[i].waitingDisconnect=[&,i]{
+        double t=now();
+        for(size_t j=0;j<sessions.size();++j){
+            auto& peer=sessions[j];
+            if(i==j||peer.finished||peer.closeSent||!live[j].window.id||!peer.job.recover||
+               !peer.job.closeFault||retryWindow[j]>t)continue;
+            if(dispatch::reserveForDisconnect(peer.faultSince,peer.faultConfirmed,t))return true;
+        }
+        return false;
+    };
     size_t scans=0,skips=0;
     while(!stop){
         try{
@@ -3387,6 +3853,7 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
             for(size_t i=0;i<sessions.size();++i){
                 auto& c=sessions[i];
                 if(c.finished)continue;
+                if(c.closeSent&&c.job.finishClose&&!stop)c.job.finishClose(c.job.window);
                 if(!io.closed(c.job.window)){remaining=ready=true;continue;}
                 if(!c.job.recover){c.finished=true;continue;}
                 if(live[i].window.id){
@@ -3403,7 +3870,7 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                     io.selectClients(live);continue;
                 }
                 c.job.window=*result;
-                c.confirmDue=0;c.confirmTries=0;c.homeClose=false;c.closeSent=c.faultSince=0;c.faultType=0;c.ret={};c.newConnection();c.next=now()+1;
+                c.confirmDue=0;c.confirmTries=0;c.homeClose=false;c.closeSent=c.faultSince=c.faultConfirmed=0;c.faultType=0;c.ret={};c.newConnection();c.next=now()+1;
                 {
                     std::lock_guard lock(guard);
                     live[i].window=*result;mail[i]={};watches[i]={};
@@ -3486,11 +3953,19 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
             }
             dispatch::Demand request{urgency,candidate.deployedCount(),
                 candidate.awaitPanel>=0||candidate.receipt||candidate.upgradeTicket||candidate.pending,candidate.resultSeen};
-            double score=request.score(visited[i]?t-completed[i]:t-watchStart+2.);
+            auto& lane=candidate.route;
+            bool approaching=recent&&urgency==7&&lane.active&&!lane.loading&&
+                ((lane.zone==lobby::room&&lane.guide.lock.x>=0&&lane.guide.flat<5)||
+                 (lane.zone==lobby::snow&&lane.winter.locked()&&lane.winter.flat<3&&
+                  (!lane.winter.missing||(lane.winter.missing==1&&lane.approachingSteps(t)))));
+            double score=request.score(visited[i]?t-completed[i]:t-watchStart+2.,approaching,
+                lane.loading||lane.blockedMoves>=2||lane.retryClose>t);
             if(recent&&candidate.resultSeen&&urgency==3)score+=1.;
-            if(recent&&urgency==7&&candidate.route.active&&!candidate.route.loading&&
-               candidate.route.zone==lobby::room&&candidate.route.guide.lock.x>=0&&
-               candidate.route.guide.flat<5)score+=.35;
+            if(recent&&(urgency==1||urgency==2)&&candidate.crowded){
+                if(!request.units&&candidate.plan.exits()&&candidate.accepted>0)score+=.6;
+                if(candidate.awaitPanel>=0||candidate.upgradeTicket)score+=.85;
+            }
+            if(urgency==6&&candidate.faultConfirmed&&t-candidate.faultConfirmed<6.)score+=1.25;
             if(rush)score=2e12+(candidate.replayTries?0:10000)+t-std::max(signals[i].first,completed[i]);
             if(score>best){best=score;pick=i;}
         }
@@ -3516,7 +3991,10 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
             current.tick();
             // One fresh, interruptible follow-up only. Do not retain the cursor
             // while another client needs a vote, retry, reconnect or a first visit.
-            if(current.followSoon&&current.route.active&&!current.finished&&now()-start<.55&&
+            bool focusedLeg=current.job.opt.infinite&&((current.route.zone==lobby::snow&&
+                current.route.winter.locked()&&!current.route.winter.missing)||
+                (current.route.zone==lobby::room&&current.route.guide.lock.x>=0));
+            if(current.followSoon&&current.route.active&&!current.finished&&now()-start<(focusedLeg?.68:.55)&&
                current.next-now()<=.15&&!current.closeSent&&!current.route.starts){
                 auto canContinue=[&]{
                     double t=now();
@@ -3528,9 +4006,9 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                         // when another board is waiting for its first tower or receipt.
                         auto& other=sessions[j];
                         bool battle=h.time>completed[j]&&(h.urgency==1||h.urgency==2);
-                        if(battle&&other.next<=t+.15&&other.waitCash<=0&&
+                        if(battle&&other.next<=t+.15&&(other.waitCash<=0||h.cash>=other.waitCash)&&
                            (!other.deployedCount()||other.receipt||other.upgradeTicket||other.awaitPanel>=0))return false;
-                        if(!visited[j]||t-completed[j]>2.7||sessions[j].closeSent||
+                        if(!visited[j]||t-completed[j]>(focusedLeg?2.45:1.9)||sessions[j].closeSent||
                            (h.time>completed[j]&&h.urgency>=3&&h.urgency!=7))return false;
                     }
                     return !stop;
@@ -3538,7 +4016,8 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                 if(canContinue()){
                     io.wait(std::clamp(cvRound((current.next-now())*1000),0,150));
                     if(canContinue()&&!current.urgent()&&!io.closed(current.job.window)){
-                        io.checkFocus();current.tick();
+                        io.checkFocus();
+                        if(!stop&&now()-start<.83)current.tick();
                     }
                 }
             }

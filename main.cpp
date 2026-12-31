@@ -185,6 +185,22 @@ struct App:QWidget{
     vector<Window> windows;
     std::atomic<bool> stop=false;
     std::thread worker;
+    std::unique_ptr<ram::TrayWatch> trayWatch;
+    void enableTrayWatch(){
+        if(verify||trayWatch)return;
+        trayWatch=std::make_unique<ram::TrayWatch>([this](int slot,const string& event){
+            QMetaObject::invokeMethod(this,[this,slot,event]{
+                // A former slot may now belong to a new run. Do not write to its
+                // status, HUD or match log, and never steal foreground focus.
+                QString line=QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss")+
+                    QString("   Очистка · №%1 · ").arg(slot)+QString::fromStdString(event);
+                history->appendPlainText(line);
+                QFile file(home()+"/cleanup.log");
+                if(file.size()<=1024*1024&&file.open(QIODevice::WriteOnly|QIODevice::Append))
+                    file.write((line+"\n").toUtf8());
+            },Qt::QueuedConnection);
+        });
+    }
     bool running=false,verify=false;
     QString model;
     QWidget hud{nullptr,Qt::Tool|Qt::FramelessWindowHint|Qt::WindowStaysOnTopHint|
@@ -281,7 +297,7 @@ struct App:QWidget{
             if(exists){layout.addWidget(&restore);layout.addWidget(&discard);}
             else layout.addWidget(new QLabel("Черновика нет"));
             auto apply=[&](int i){
-                QString action=i==-1?"Добавить черновик в последние 8 маршрутов?":i==-2?"Удалить черновик?":"Удалить выбранный маршрут?";
+                QString action=i==-1?"Добавить черновик в список маршрутов?":i==-2?"Удалить черновик?":"Удалить выбранный маршрут?";
                 if(QMessageBox::question(&dlg,"Маршруты",action,QMessageBox::Yes|QMessageBox::No,QMessageBox::No)!=QMessageBox::Yes)return;
                 try{
                     if(!editLesson(dir,i))throw Lost("file");
@@ -307,7 +323,7 @@ struct App:QWidget{
             indicator("Мало шагов · продолжайте");notice=now()+1.5;return;
         }
         checkpoint();
-        if(!lesson->save()){endTeacher("Учитель · ошибка сохранения, проверьте черновик");return;}
+        if(!lesson->save()){endTeacher("Учитель · проверьте черновик и лимит 24 маршрутов");return;}
         learn->setChecked(true);transit->setChecked(true);
         endTeacher(QString("Учитель · сохранено шагов %1").arg(lesson->count()));
         QApplication::beep();
@@ -354,7 +370,7 @@ struct App:QWidget{
         if(QMessageBox::question(this,"Учитель Endless",
             "Перейдите в выбранное окно Roblox и нажмите F8 в лобби. Пройдите до площадки Endless. Повторное F8 сохраняет маршрут сразу.\n\n"
             "Записываются признаки игрового кадра, WASD, пробел, стрелки влево/вправо, повороты с правой кнопкой и колесо. Закройте чат и не вводите текст. "
-            "Смена окна ставит запись на паузу. End предлагает сохранить. Хранятся последние 8 маршрутов на этом ПК.\n\nПодготовить запись?",
+            "Смена окна ставит запись на паузу. End предлагает сохранить. Хранится до 24 маршрутов. При заполнении удали ненужную запись вручную.\n\nПодготовить запись?",
             QMessageBox::Yes|QMessageBox::No,QMessageBox::Yes)!=QMessageBox::Yes)return;
         lessonLock=CreateMutexW(nullptr,FALSE,L"Local\\WavePilot.OneProcess.1");
         if(!lessonLock||GetLastError()==ERROR_ALREADY_EXISTS){
@@ -431,7 +447,7 @@ struct App:QWidget{
         shortcutDown=chord;f7Down=f7;
     }
     App(bool verify):verify(verify){
-        setWindowTitle("WavePilot 5.0 RC 6");
+        setWindowTitle("WavePilot 5.0 RC 14");
         setWindowIcon(QIcon(local("compat/wave.ico")));
         setMinimumSize(866,575);resize(975,655);
         setStyleSheet(R"(
@@ -457,7 +473,7 @@ struct App:QWidget{
         auto layout=new QVBoxLayout(this);layout->setContentsMargins(23,18,23,20);layout->setSpacing(13);
         auto row=[&](){auto r=new QHBoxLayout;layout->addLayout(r);r->setSpacing(12);return r;};
         auto label=[](QString text,const char* key="muted"){auto l=new QLabel(text);l->setObjectName(key);return l;};
-        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 6","version"));
+        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 14","version"));
         top->addStretch();
         auto small=new QPushButton("Мини-HUD   Ctrl+Alt+W");
         recoveryBox->setToolTip("Перезапуск при отключении или закрытии через Roblox Account Manager. Привязка логинов при F7.");
@@ -471,7 +487,7 @@ struct App:QWidget{
         hud.setStyleSheet("QWidget{background:#101a29;color:#e3edf7;font:10pt 'Segoe UI';}QLabel#flag{color:#6ce4bd;font-weight:600;}");
         auto wrap=new QVBoxLayout(&hud);wrap->setContentsMargins(14,8,14,9);wrap->setSpacing(3);
         auto line=new QHBoxLayout;
-        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 6"));line->addStretch();
+        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 14"));line->addStretch();
         hudState->setObjectName("flag");line->addWidget(hudState);wrap->addLayout(line);
         hudText->setWordWrap(true);wrap->addWidget(hudText,1);
         auto keys=new QLabel("F7  пуск      End  стоп      Ctrl+Alt+W  окно");
@@ -730,7 +746,10 @@ struct App:QWidget{
             }
         }
         if(!launching&&(layoutOnly||tile->isChecked())&&jobs.size()>1){
-            try{tileWindows(jobs);}
+            try{tileWindows(jobs,[this](int slot,const string& msg){
+                message(slot?QString("№%1 · %2").arg(slot).arg(QString::fromStdString(msg)):QString::fromStdString(msg));
+            });}
+            catch(Stopped&){CloseHandle(lock);if(tucked)showNormal();message("Остановлено");return;}
             catch(const std::exception& e){CloseHandle(lock);if(tucked)showNormal();message(QString::fromUtf8(e.what()));return;}
             for(const auto& j:jobs){
                 auto w=j.window;int i=j.opt.slot-1;windows[i]=w;
@@ -745,7 +764,7 @@ struct App:QWidget{
         bool logging=verify||logs.start(home());
         controls(true);stop=false;
         if(!logging)message("Не удалось создать журнал запуска · проверьте доступ к папке данных");
-        message(QString("WavePilot 5.0 RC 6 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
+        message(QString("WavePilot 5.0 RC 14 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
         message("Папка данных · "+QDir::toNativeSeparators(home()));
         for(const auto& j:jobs){
             const auto& o=j.opt;
@@ -766,6 +785,12 @@ struct App:QWidget{
         if(fieldMode->isChecked())message(learn->isChecked()?"Модель поля · общая для окон · обучение до 2 ГБ · Field-v1":"Модель поля · встроенные веса, без сбора");
         else if(learn->isChecked())message("Обучение · камера по картам, до 1024 фрагментов 33 × 33 и сравнение старта на выбранных картах");
         if(worker.joinable())worker.join();
+        try{enableTrayWatch();}
+        catch(const std::exception&){message("Очистка трея недоступна · продолжаю без неё");}
+        if(trayWatch){
+            message("Очистка трея · после End слежу за закрытием выбранных клиентов до выхода из WavePilot");
+            if(!launching)for(const auto& j:jobs)trayWatch->watch(j.window,j.opt.slot);
+        }
         auto data=home().toStdWString();
         if(!profiles.empty())message("RAM · восстановление после закрытия · перезапуск через 180 с в лобби");
         else message("RAM · восстановление через Account Manager выключено");
@@ -793,7 +818,7 @@ struct App:QWidget{
                     catch(const std::exception&){model.reset();log(0,"Модель несовместима · использую OpenCV");}
                 }
                 if(launching){
-                    owner=ram::launchBatch(jobs,profiles,log,stop);
+                    owner=ram::launchBatch(jobs,profiles,log,stop,trayWatch.get());
                     QMetaObject::invokeMethod(this,[this,jobs]{
                         for(auto& j:jobs){
                             auto w=j.window;int i=j.opt.slot-1;windows[i]=w;
@@ -803,7 +828,7 @@ struct App:QWidget{
                         message("RAM · сетка проверена, начинаю автопроход");
                     },Qt::QueuedConnection);
                 }
-                ram::bindProfiles(jobs,profiles,log);
+                ram::bindProfiles(jobs,profiles,log,trayWatch.get());
                 profiles.clear();
                 auto input=desktop(owner,stop);
                 input->wait(380);
@@ -814,14 +839,18 @@ struct App:QWidget{
             QMetaObject::invokeMethod(this,[this,result,launching,tucked]{message(result);controls(false);if(launching)scan();if(tucked&&isMinimized())showNormal();},Qt::QueuedConnection);
         });
     }
-    ~App(){if(lesson)try{lesson->pause(now());checkpoint();}catch(...){}closeTeacher();stop=true;if(worker.joinable())worker.join();}
+    ~App(){if(lesson)try{lesson->pause(now());checkpoint();}catch(...){}closeTeacher();stop=true;
+        if(trayWatch)trayWatch->cancel();
+        if(worker.joinable())worker.join();
+        trayWatch.reset();
+    }
 };
 }
 int main(int argc,char** argv){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     cv::setNumThreads(1);
     QApplication app(argc,argv);
-    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 6");
+    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 14");
     auto args=app.arguments();
     if(args.contains("--ram-check"))return ram::checkIdentities();
     bool verify=args.contains("--verify")||args.contains("--test");
@@ -831,17 +860,17 @@ int main(int argc,char** argv){
             QString reason=instance.error==ERROR_ALREADY_EXISTS?
                 QString("WavePilot уже запущен. Переключитесь в его окно через Alt+Tab."):
                 QString("Не удалось проверить запуск WavePilot. Код Windows %1.").arg(instance.error);
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 6",reason);
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 14",reason);
             return 0;
         }
         PreviousApp other;
         EnumWindows(findPreviousApp,reinterpret_cast<LPARAM>(&other));
         if(other.pid){
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 6",
-                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 6.").arg(other.title).arg(other.pid));
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 14",
+                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 14.").arg(other.title).arg(other.pid));
             return 0;
         }
-    }else if(!verifyInstance()||!RunLogs::check()||!ram::test())return 99;
+    }else if(!gridSelfTest()||!verifyInstance()||!RunLogs::check()||!ram::test())return 99;
     App window(verify);
     if(verify){
         if(qEnvironmentVariableIsSet("WP_TEST_RAM_LIST")){

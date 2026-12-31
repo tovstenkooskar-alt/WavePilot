@@ -4,8 +4,56 @@
 #include "stability.hpp"
 #include "geometry.hpp"
 #include <fstream>
+#include <QImage>
 namespace wp {
 int selfTest(const std::filesystem::path& data){
+    {
+        Plan bend;bend.road=Mat::zeros(180,320,CV_8U);
+        bend.road(Rect(40,98,162,10)).setTo(255);
+        if(bend.bendCoverage({100,82})!=0)return 1401;
+        bend.road(Rect(116,40,10,65)).setTo(255);
+        if(!bend.bendCoverage({100,82}))return 1402;
+        fprintf(stderr,"RC14: bend and straight lane OK\n");
+    }
+    if(auto dir=qEnvironmentVariable("WP_RC14_PANELS");!dir.isEmpty()){
+        int panels=0,matched=0,unreadable=0;
+        for(auto [name,price]:std::initializer_list<std::pair<const char*,int>>{
+            {"1-2",3000},{"1-4",3000},{"1-6",3000},{"2-0",3000},{"2-3",3000},
+            {"3-1",3000},{"3-11",3000},{"3-4",3000},{"3-5",3000},{"3-6",20000},
+            {"3-8",20000},{"3-9",20000},{"4-0",3000},{"4-11",3000},{"4-2",20000},
+            {"4-9",3000},{"5-0",3000},{"5-2",3000},{"5-4",3000},{"6-0",1750},
+            {"6-10",1700},{"6-2",13500},{"6-5",1750},{"6-7",1750},{"6-8",1750}}){
+            auto img=QImage(dir+"/window-"+name+".png").convertToFormat(QImage::Format_ARGB32);
+            if(img.isNull())return 1403;
+            Mat f(img.height(),img.width(),CV_8UC4,img.bits());
+            ++panels;
+            for(auto size:{cv::Size(800,450),cv::Size(800,599),cv::Size(800,600),cv::Size(960,540),
+                cv::Size(1024,768),cv::Size(1280,720),cv::Size(1366,768),cv::Size(1600,900),
+                cv::Size(1920,1080),cv::Size(2560,1440),cv::Size(3440,1440)}){
+                Mat image;cv::resize(f,image,size);
+                auto p=panel(image);
+                if(p.open&&p.offer&&!p.maximum&&p.price==price)matched++;
+                else if(p.price>0||size==f.size()||size==cv::Size(800,600))return 1404;
+                else ++unreadable;
+            }
+            auto p=panel(f);
+            Mat obscured=f.clone();
+            obscured(Rect(3*p.buy.x-27,3*p.buy.y+3,54,13)).setTo(cv::Scalar::all(0));
+            if(panel(obscured).price>0)return 1405;
+        }
+        int decks=0;
+        for(int i=1;i<=6;++i){
+            auto img=QImage(dir+QString("/window-%1-0.png").arg(i)).convertToFormat(QImage::Format_ARGB32);
+            if(img.isNull())return 1406;
+            Mat f;cv::resize(Mat(img.height(),img.width(),CV_8UC4,img.bits()),f,{800,600});
+            auto deck=cards(f);
+            bool found=false;
+            for(auto c:deck)if(c.cost==(i==6?15000:13000)&&c.portraitY>=145&&c.portraitY<163)found=true;
+            if(!found)return 1407;
+            ++decks;
+        }
+        fprintf(stderr,"RC14: %d panels x 11 sizes: %d correct, %d unreadable, 0 wrong; %d decks OK\n",panels,matched,unreadable,decks);
+    }
     if(int e=field::School::check())return 470+e;
     if(!data.empty()&&std::filesystem::exists(data/"panel40.raw")){
         auto m=raw(data/"panel40.raw");auto s=readStats(m,panel(m));
@@ -41,6 +89,17 @@ int selfTest(const std::filesystem::path& data){
     auto q=sites[0];auto spread=p.sites({q},{},true);
     if(spread.empty()||std::abs(q.x-spread.front().x)<80)return 22;
     for(P pos:sites)if(p.road.at<uchar>(pos)||p.blocked.at<uchar>(pos))return 23;
+    auto partial=p;
+    std::erase_if(partial.gates,[&](const Gate& g){return g.exit&&dist(q,g.center)<77;});
+    if(!p.sameExitLane(partial)||p.openingSite(q,partial)||!p.openingSite(spread.front(),partial))return 495;
+    auto jitter=p;
+    for(auto& gate:jitter.gates)if(gate.exit&&dist(q,gate.center)<77)gate.center.x+=8;
+    if(!compatibleTarget(p,p,q)||!compatibleTarget(p,jitter,q)||compatibleTarget(p,partial,q))return 497;
+    auto contrary=p;
+    for(auto& gate:contrary.gates)if(gate.exit&&dist(q,gate.center)<77)gate.exit=false;
+    if(compatibleTarget(p,contrary,q))return 498;
+    auto match=p;match.road=Mat::zeros(p.road.size(),p.road.type());
+    if(compatibleTarget(p,match,q))return 499;
     if(analyze(blank).usable(false)||vote(blank)||outcome(blank).yes.x||panel(blank).offer||menu(blank,1,1).x)return 24;
     auto ghost=field.clone();
     ghost(Rect(q.x-2,q.y-7,5,8)).setTo(cv::Scalar(6,250,6,255));

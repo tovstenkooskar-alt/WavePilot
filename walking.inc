@@ -204,10 +204,30 @@ inline int stairSide(const Mat& m){
 inline int staircase(const Mat& m,int* width=nullptr){
     // A red/white doorway with a dark opening and wooden stairs below it.
     // Even a well centered arch is forbidden if it has a blue queue pad.
+    // Bound the red samples of each post by a prefix sum over the full
+    // columns. For d>=9 all 15 sampled rows are distinct, so a failed
+    // bound cannot discard any arch accepted by the exact test below.
+    Mat sums(185,m.cols,CV_8U);
+    sums.row(0).setTo(0);
+    for(int y=0;y<184;++y){
+        const auto* src=m.ptr<B>(y);
+        auto* out=sums.ptr<unsigned char>(y+1);
+        auto* prev=sums.ptr<unsigned char>(y);
+        for(int x=0;x<m.cols;++x){
+            auto c=src[x];
+            out[x]=prev[x]+(c[2]>118&&c[2]>c[1]+62&&c[2]>c[0]+59);
+        }
+    }
     int best=-1,score=0;
     for(int d=9;d<=58;d+=2)for(int x=32+d;x<370-d;x+=3)
     for(int y=std::max(40,2*d);y<184&&y+d<245;y+=3){
         if(peak(m.at<B>(y-d,x))>100)continue;
+        const auto *hi=sums.ptr<unsigned char>(y),*lo=sums.ptr<unsigned char>(y-2*d);
+        auto redCount=[&](int cx){
+            int k=std::max(1,d/10);
+            return hi[cx]-lo[cx]+hi[cx+k]-lo[cx+k]+hi[cx-k]-lo[cx-k];
+        };
+        if(redCount(x-d)<7||redCount(x+d)<7)continue;
         int red[2]={},white[2]={},dark=0,wood=0,blue=0;
         for(int i=0;i<15;i++){
             int row=y-2*d+i*2*d/15;
@@ -223,11 +243,14 @@ inline int staircase(const Mat& m,int* width=nullptr){
                 blue+=c[0]>106&&c[0]>c[2]+38&&c[1]>81;
             }
         }
+        // Reject non-doors before sampling the entire floor below every
+        // possible arch. The wide scan can only increase the blue count.
+        if(blue>4||wood<23||dark<27||std::min(red[0],red[1])<7||std::min(white[0],white[1])<4)continue;
         for(int j=y;j<std::min(235,y+3*d);j+=2)for(int dx=-d;dx<=d;dx+=2){
             B c=m.at<B>(j,x+dx);
             blue+=c[0]>116&&c[0]>c[2]+46&&c[1]>106;
         }
-        if(blue>4||wood<23||dark<27||std::min(red[0],red[1])<7||std::min(white[0],white[1])<4)continue;
+        if(blue>4)continue;
         // Reject narrow false matches on fence posts and the rims of queue pads.
         int tread=0,queue=0;
         for(int j=y;j<std::min(242,y+2*d);j+=2)for(int dx=-d;dx<=d;dx+=2){
@@ -956,7 +979,14 @@ struct Approach {
         lock={};missing=flat=high=steer=wait=0;
     }
 };
+#include "winter_nav.inc"
 struct Walker{
+    WinterRoute winter;
+    StairWatch stairs;
+    bool approachingSteps(double t)const{return zone==snow&&stairs.protectedAt(t);}
+    Demonstrations::Trail views;
+    bool hallLesson=false;
+    int hallBypass=0,hallSide=0;
     Approach guide;
     int reached=0,renewed=0;
     double leftSnow=0;
@@ -973,7 +1003,7 @@ struct Walker{
             if(!reentry(t))return false;
             renewed|=1<<zone;
         }
-        leftSnow=0;nearUntil=0;retryClose=0;
+        leftSnow=0;nearUntil=0;retryClose=0;stairs={};
         reached|=1<<zone;entered=t;walks=search=0;
         if(managed)lobbySince=t;
         return true;
@@ -983,23 +1013,12 @@ struct Walker{
     double nearUntil=0,doorSeen=0;
     string doorView;
     struct Action{int mask,ms;const char* reason=nullptr;};
-    int signBest=0,signFlat=0,treeMoves=0;
-    double treeDue=0,archSeen=0;
+    int signBest=0,signFlat=0;
+    double archSeen=0;
     void entranceProgress(int width,double t){
         if(width>=signBest+4){signBest=width;signFlat=0;checkpoint=t;legMoves=0;}
         else ++signFlat;
         if(lobbySince>0&&signFlat<5)nearUntil=std::max(nearUntil,std::min(lobbySince+210,t+12));
-    }
-    Action signedDoor(int x,int width){
-        int dx=x-200,err=std::abs(dx);
-        int side=dx<0?2:8;
-        if(signFlat>=6||blockedMoves>=2){
-            signFlat=blockedMoves=0;
-            return {4|side,165,"Endless · освобождаю путь к лестнице"};
-        }
-        if(err>74)return {dx<0?64:128,std::clamp(err/2,46,87),"Endless · разворот к вывеске"};
-        if(err>21)return {1|side,std::clamp(err*2,76,165),"Endless · выхожу к центру лестницы"};
-        return {1,width>49?125:190,"Endless · иду к двери под вывеской"};
     }
     int milestone=0,shopSide=0,shopZone=0;
     double shopUntil=0,relocateDue=0;
@@ -1013,7 +1032,7 @@ struct Walker{
         if(t>shopUntil||zone!=shopZone||loading)return {};
         return {side,255,"магазин · ухожу в сторону от панели"};
     }
-    bool expired(double t)const{return lobbySince>0&&t-lobbySince>=180&&t>=nearUntil;}
+    bool expired(double t)const{return lobbySince>0&&t-lobbySince>=180&&t>=nearUntil&&!approachingSteps(t);}
     bool lockDoor(const Landmark& at,const string& v,double t){
         if(zone!=plaza||at.scene!=holiday||at.x<0||at.start.x||at.side||
            at.cue==avoid||at.cue==wrongPad||std::abs(at.x-200)>65){
@@ -1087,6 +1106,7 @@ struct Walker{
     string lastApproach;
     int bypassTurn=0;
     void avoidShop(const string& view,int turn,double t){
+        winter.resetSearch();
         if(!Tracks::valid(view))return;
         if(traps.size()>=8)traps.erase(traps.begin());
         traps.push_back({view,turn,t+55});
@@ -1226,8 +1246,17 @@ struct Walker{
     }
     int exitStep=0,exitCount=0,escapeDir=64;
     double insideSince=-1,escapeUntil=0,exitExpiry=0;
+    int wrongSeries=0;
+    double wrongAt=-100;
+    bool repeatedQueue(double t)const{return zone==snow&&wrongSeries>=3&&t>=wrongAt&&t-wrongAt<32;}
+    bool stillWrong(const Mat& a,const Mat& b,double t)const{
+        if(!repeatedQueue(t)||!expired(t)||loading||starts)return false;
+        auto at=inspectLobby(b,describe(b),true);
+        return queueDecision(a,b,at,zone,true)==QueueDecision::leave;
+    }
     vector<string> badViews;
     void rejected(const string& view){
+        winter.resetSearch();
         pupil.rotate();newLeg();
         rescue=blockedMoves=stillCount=0;
         if(badViews.size()>=8)badViews.erase(badViews.begin());
@@ -1242,6 +1271,8 @@ struct Walker{
         segment.clear();outstanding={};priorView.clear();
         if(!exitCount||now()>escapeUntil)escapeDir=64;
         else if(exitCount%3==0)escapeDir=escapeDir==64?128:64;
+        wrongSeries=now()-wrongAt<32?wrongSeries+1:1;
+        wrongAt=now();
         ++exitCount;
         exitStep=3;exitExpiry=now()+12;escapeUntil=now()+16;
         trail.clear();before.clear();usedHint.clear();pending={};
@@ -1249,6 +1280,8 @@ struct Walker{
     }
     Action leavePad(){
         int step=exitStep--;
+        if(step==3&&repeatedQueue(now()))
+            return {4|16|(wrongSeries%2?2:8),310,"EXIT · боковой прыжок от повторной очереди"};
         if(step==3)return {4|escapeDir,305,"EXIT · отхожу с поворотом"};
         return {escapeDir,step==2?285:235,"EXIT · разворачиваюсь от обычной очереди"};
     }
@@ -1271,6 +1304,8 @@ struct Walker{
         int z=floorZone(second);
         if(z==unknown||z!=floorZone(first))return;
         if(zone==z){if(loading)segment.clear();loading=false;return;}
+        // White snow and dark decoration are not a teleport to Play Here.
+        if(zone==snow&&z==plaza&&!loading&&(outdoors(first)||outdoors(second)))return;
         auto hasQueues=[](const Mat& m){return landing(m).x>=0||queueDoors(m).count>=2;};
         bool hallProof=z==room&&zone==snow&&hasQueues(first)&&hasQueues(second);
         if(zone!=unknown&&!loading&&!hallProof&&!(z==room&&orangeGate(first)&&orangeGate(second))&&
@@ -1287,10 +1322,10 @@ struct Walker{
             for(auto& step:trail)school->remember(step.stage,step.view,step.mask,step.ms);
             school->save();
         }
-        signBest=signFlat=treeMoves=0;treeDue=archSeen=0;
+        signBest=signFlat=0;archSeen=0;winter={};stairs={};views={};hallBypass=hallSide=0;hallLesson=false;
         milestone=shopSide=0;relocateDue=0;doorView.clear();nearUntil=doorSeen=0;legMoves=doorBest=doorFlat=doorMiss=0;
         traps.clear();lastApproach.clear();bypassTurn=0;
-        exitStep=exitCount=0;badViews.clear();insideSince=-1;escapeUntil=0;
+        exitStep=exitCount=wrongSeries=0;wrongAt=-100;badViews.clear();insideSince=-1;escapeUntil=0;
         landmark=rescue=blockedMoves=zoomTries=0;rescueDue=zoomDue=0;pupil={};newLeg();trail.clear();usedHint.clear();zone=z;loading=false;checkpoint=now();recoveries=bestWidth=0;
         avoidTurns=pathSteps=mainTurns=idleMoves=turns=search=0;ground.release();
     }
@@ -1374,12 +1409,13 @@ struct Walker{
         routeStage=-1;escapePhase=boxed=0;
     }
     void invalidate(){
+        views={};hallBypass=hallSide=0;hallLesson=false;winter.resetSearch();
         rescue=blockedMoves=0;pupil.align=true;pupil.previous.clear();guide={};finish.clear();outstanding={};pending={};segment.clear();trail.clear();before.clear();
         lastKeys=lastDuration=0;ground.release();detourPhase=escapePhase=0;
         priorView.clear();usedHint.clear();
     }
     Action follow(const Landmark& at,const string& v,const Mat& m){
-        ++walks;search=0;detourPhase=0;
+        ++walks;search=0;detourPhase=0;hallLesson=false;
         auto& g=guide;
         if(g.cool>0)--g.cool;
         if(!at.foot){
@@ -1397,10 +1433,14 @@ struct Walker{
         Approach::Target t{at.x,at.foot,at.width,int(at.error)};
         const auto old=g.lock;
         bool fresh=old.x<0;
-        if(fresh){g.flat=0;g.high=t.w;g.wait=0;g.blocked=0;finish.clear();}
+        if(fresh){hallBypass=hallSide=0;g.flat=0;g.high=t.w;g.wait=0;g.blocked=0;finish.clear();}
         archSeen=now();g.lock=t;g.missing=0;g.steer=0;
-        if(t.w>=g.high+6){g.high=t.w;g.flat=0;g.blocked=0;}
-        else if(!fresh)++g.flat;
+        // Turning the camera and sidestepping towards the centre are not
+        // failed forward steps. Otherwise a wide offset exhausts the budget.
+        if(t.w>=g.high+6){g.high=t.w;g.flat=0;g.blocked=hallBypass=0;}
+        else if(!fresh&&std::abs(old.x-200)>=std::abs(t.x-200)+8){
+            g.flat=std::max(0,g.flat-1);g.blocked=0;
+        }else if(!fresh)++g.flat;
         // A narrow distant arch can stay visible behind a table. Take one
         // lateral step before abandoning it. Never sidestep on the threshold.
         if(g.flat==5&&t.w<60&&std::abs(t.x-200)<38&&stillCount<3){
@@ -1434,19 +1474,37 @@ struct Walker{
         if(t.w>=94&&std::abs(d)<32&&g.wait++<2)
             return {0,0,"маршрут · жду START у порога"};
         int offset=path.waypoint-200;
-        if(path.barrier>=80&&t.w<66&&std::abs(offset)>=19){
-            int side=offset<0?2:8;
-            if(++g.blocked>=3){
-                g.blocked=0;
-                return {4|side,185,"маршрут · освобождаю проход"};
+        if(t.w<66&&std::abs(d)<=44&&path.barrier<80&&stillCount<2&&school&&
+           views.current==v&&views.zone==room&&now()>=escapeUntil&&!exitStep){
+            auto next=pupil;
+            auto hit=school->demos.sequence(next,views);
+            if(hit&&hit->mask&1&&!(hit->mask&~11)&&!hit->dx&&!hit->dy&&!hit->wheel&&
+               !(d>12&&(hit->mask&2))&&!(d<-12&&(hit->mask&8))&&
+               (std::abs(d)<25||(hit->mask&10))){
+                pupil=next;hallLesson=true;
+                return send({hit->mask,std::min(hit->ms,150),"зал · подход по серии кадров учителя"});
             }
-            return {side,122,"маршрут · обхожу препятствие по полу"};
         }
-        g.blocked=0;
+        if(path.barrier>=80&&t.w<66&&std::abs(offset)>=19){
+            if(!hallBypass)hallSide=offset<0?2:8;
+            if(++hallBypass>=3){
+                hallBypass=0;
+                return {4|(hallSide==2?8:2),148,"зал · возвращаюсь из тупика к линии подхода"};
+            }
+            return {hallSide,122,"маршрут · обхожу препятствие по полу"};
+        }
+        g.blocked=hallBypass=0;
+        if(std::abs(d)>24&&std::abs(d)<=40&&t.w<60&&path.barrier<60&&stillCount<2)
+            return send({d<0?3:9,105,"зал · сближаюсь и выравниваюсь"});
         if(std::abs(d)>24)return {d<0?2:8,std::clamp(std::abs(d)*2,66,117),"маршрут · совмещаюсь с проёмом"};
         if(std::abs(offset)>=38&&t.w<55)
             return {offset<0?3:9,118,"маршрут · через промежуточную точку"};
-        return send({1,t.w>=85?86:t.w>=55?138:190,"маршрут · подхожу к арке"});
+        // Do not accelerate alignment, the final pad, a blocked path or a
+        // teacher's command. Use the extra stride only on clear ground.
+        bool straight=!fresh&&t.w>=old.w+3&&t.w<65&&std::abs(d)<=16&&
+                      std::abs(offset)<26&&path.barrier<45&&!stillCount&&!g.flat;
+        return send({1,straight?(t.w<48?255:190):t.w>=85?86:t.w>=55?138:190,
+                     "маршрут · подхожу к арке"});
     }
     bool guiding(const Landmark& at)const{
         return zone==room&&at.scene==room&&at.cue!=avoid&&at.cue!=wrongPad&&
@@ -1456,6 +1514,7 @@ struct Walker{
         // All three sources (demonstrations, learned edges and winter trails)
         // must respect the same recovery window after a rejected queue.
         return school&&zone!=unknown&&!loading&&now()>=escapeUntil&&
+               !(zone==snow&&winter.locked())&&
                !detourPhase&&!escapePhase&&!rescue&&!exitStep&&!at.start.x&&
                at.cue!=wrongPad&&at.cue!=avoid&&!at.side&&!guiding(at);
     }

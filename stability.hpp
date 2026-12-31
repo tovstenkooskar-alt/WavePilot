@@ -62,6 +62,25 @@ inline bool previewStill(const Mat& before,const Mat& a,const Mat& b,P site){
     }
     return total>=120&&matched*100>=total*55&&sectors>=4&&columns>=3;
 }
+// Reuse a clean lane only for the same target. Range circles can move the
+// detected contact a few pixels. A different gate cannot stand in for it.
+inline bool compatibleTarget(const Plan& base,const Plan& live,P q){
+    if(live.roof||base.conflictsWith(live)||live.conflictsWith(base)||
+       !base.openingSite(q,base)||base.road.empty()||base.road.size()!=live.road.size())return false;
+    for(const auto& g:live.gates)if(!g.exit&&
+        (dist(q,g.center)<32||dist(q,g.contact)<24))return false;
+    for(const auto& out:base.gates)if(out.exit){
+        Plan only;only.gates={out};
+        if(!base.openingSite(q,only))continue;
+        for(const auto& other:live.gates)if(other.exit&&dist(out.center,other.center)<=12&&
+            dist(out.contact,other.contact)<=18&&dist(q,other.center)>=26&&
+            (other.contact-other.center).dot(q-other.center)>=0){
+            Mat overlap;cv::bitwise_and(base.road,live.road,overlap);
+            if(cv::countNonZero(overlap)*100>=55*std::max(290,cv::countNonZero(base.road)))return true;
+        }
+    }
+    return false;
+}
 struct PurchaseProof{
     Card card;
     P site;

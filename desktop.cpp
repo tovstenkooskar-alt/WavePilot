@@ -163,8 +163,13 @@ struct Native:IO{
         if(stop||down(VK_END))throw Stopped{};
     }
     void wait(int ms)override{
-        do{check();Sleep(std::min(ms,10));ms-=10;}while(ms>0);
-        check();
+        const double until=now()+ms*.001;
+        for(;;){
+            check();
+            const double remaining=until-now();
+            if(remaining<=0)break;
+            Sleep(DWORD(std::clamp(int(std::ceil(remaining*1000)),1,10)));
+        }
     }
     void requireFocus(HWND active){
         if(active&&(active==owner||selectedClient(active)))return;
@@ -429,7 +434,15 @@ struct Native:IO{
                 if(!send(keys[i],false))throw Lost("Windows отклонила шаг");
                 held|=1<<i;
             }
-            for(int t=0;t<duration;t+=12){wait(std::min(12,duration-t));guard(current);idle();}
+            // The previous loop slept twice per 12 ms *plus* focus checks.
+            // Count all elapsed time against the teacher's movement duration.
+            const double until=now()+duration*.001;
+            while(true){
+                const double remaining=until-now();
+                if(remaining<=0)break;
+                wait(std::clamp(int(std::ceil(remaining*1000)),1,10));
+                guard(current);idle();
+            }
         }catch(...){release(held);throw;}
         release(held);wait(35);guard(current);
     }
@@ -460,60 +473,201 @@ struct Native:IO{
     }
 };
 }
-void tileWindows(vector<Job>& jobs){
-    MONITORINFO m{};m.cbSize=sizeof(m);
-    if(!GetMonitorInfoW(MonitorFromWindow(handle(jobs.front().window),MONITOR_DEFAULTTONEAREST),&m))
-        throw Lost("Не определена рабочая область");
-    auto area=m.rcWork;
-    int bx=0,by=0;
-    for(auto& j:jobs){
-        auto h=handle(j.window);auto w=identify(h);
-        if(!w.id||w.pid!=j.window.pid||!(GetWindowLongPtrW(h,GWL_STYLE)&WS_CAPTION))
-            throw Lost("Для сетки нужны открытые окна Roblox в оконном режиме");
-        if(IsZoomed(h)){ShowWindow(h,SW_RESTORE);w=identify(h);}
-        RECT r{};
-        if(!w.id||!GetWindowRect(h,&r))throw Lost("Не удалось измерить рамку Roblox");
-        bx=std::max(bx,int(r.right-r.left)-w.w);
-        by=std::max(by,int(r.bottom-r.top)-w.h);
+namespace {
+void gridCheck(const std::atomic<bool>* stop){
+    if((stop&&stop->load())||down(VK_END))throw Stopped{};
+}
+void gridWait(int ms,const std::atomic<bool>* stop){
+    while(ms>0){gridCheck(stop);Sleep(std::min(ms,25));ms-=25;}
+    gridCheck(stop);
+}
+bool framed(HWND h){return (GetWindowLongPtrW(h,GWL_STYLE)&WS_CAPTION)==WS_CAPTION;}
+bool fullscreen(HWND h){
+    RECT r{};MONITORINFO info{};info.cbSize=sizeof(info);
+    if(framed(h)||!GetWindowRect(h,&r)||!GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONULL),&info))return false;
+    auto m=info.rcMonitor;
+    return abs(r.left-m.left)<=2&&abs(r.top-m.top)<=2&&abs(r.right-m.right)<=2&&abs(r.bottom-m.bottom)<=2;
+}
+struct NativeGrid {
+    const std::atomic<bool>* stop;
+    void wait(int ms){gridWait(ms,stop);}
+    bool prepare(const Job& j,const Logger& log){
+        return prepareGridWindow(j.window,j.opt.slot,log,stop);
     }
-    auto g=gridFor(int(jobs.size()),area.right-area.left,area.bottom-area.top,bx,by);
-    if(!g.columns)throw Lost("Не хватает места для сетки от 800 × 450 · выберите меньше окон");
-    for(int i=0;i<int(jobs.size());++i){
-        auto h=handle(jobs[i].window);
-        auto w=identify(h);RECT r{};
-        if(!w.id||w.pid!=jobs[i].window.pid||!GetWindowRect(h,&r)||
-           !SetWindowPos(h,HWND_TOP,area.left+i%g.columns*(g.width+bx),area.top+i/g.columns*(g.height+by),
-                         g.width+r.right-r.left-w.w,g.height+r.bottom-r.top-w.h,SWP_NOACTIVATE|SWP_NOOWNERZORDER))
-            throw Lost("Не удалось разместить окно Roblox");
+    bool measure(Window& w,RECT& r){
+        auto h=handle(w);auto current=identify(h);
+        if(!current.id||current.pid!=w.pid||!framed(h)||IsZoomed(h)||!GetWindowRect(h,&r))return false;
+        w=current;return true;
     }
-    // Allow time for Roblox to finish changing frame styles and resizing.
-    for(int pass=0;pass<16;pass++){
-        if(pass==5||pass==10){
-            for(int i=0;i<int(jobs.size());++i){
-                auto h=handle(jobs[i].window);auto w=identify(h);RECT r{};
-                if(!w.id||w.pid!=jobs[i].window.pid||!GetWindowRect(h,&r))continue;
-                SetWindowPos(h,HWND_TOP,area.left+i%g.columns*(g.width+bx),area.top+i/g.columns*(g.height+by),
-                    g.width+r.right-r.left-w.w,g.height+r.bottom-r.top-w.h,SWP_NOACTIVATE|SWP_NOOWNERZORDER);
+    bool work(Window w,RECT& r){
+        MONITORINFO m{};m.cbSize=sizeof(m);
+        if(!GetMonitorInfoW(MonitorFromWindow(handle(w),MONITOR_DEFAULTTONEAREST),&m))return false;
+        r=m.rcWork;return true;
+    }
+    void move(Window w,int x,int y,int width,int height){
+        gridCheck(stop);
+        SetWindowPos(handle(w),HWND_TOP,x,y,width,height,
+                     SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+    }
+    bool clear(Window w,DWORD& blocker){return visible(w,&blocker);}
+};
+template<class Backend>
+void arrangeGrid(vector<Job>& jobs,const Logger& log,Backend& api){
+    auto drop=[&](auto reason){
+        std::erase_if(jobs,[&](Job& j){
+            string error=reason(j);
+            if(error.empty())return false;
+            log(j.opt.slot,"Автосетка · пропускаю окно · "+error);
+            return true;
+        });
+        if(jobs.empty())throw Lost("Автосетка · нет доступных окон Roblox");
+    };
+    drop([&](Job& j){return api.prepare(j,log)?"":"нет подтверждённого оконного режима";});
+    while(true){
+        int bx=0,by=0;RECT area{};
+        drop([&](Job& j){
+            RECT r{};
+            if(!api.measure(j.window,r))return "окно недоступно";
+            bx=std::max(bx,int(r.right-r.left)-j.window.w);
+            by=std::max(by,int(r.bottom-r.top)-j.window.h);
+            return "";
+        });
+        if(!api.work(jobs.front().window,area))throw Lost("Не определена рабочая область");
+        auto g=gridFor(int(jobs.size()),area.right-area.left,area.bottom-area.top,bx,by);
+        if(!g.columns){
+            log(jobs.back().opt.slot,"Автосетка · не помещается на экране, пропускаю окно");
+            jobs.pop_back();
+            if(jobs.empty())throw Lost("Не хватает места для сетки от 800 × 450");
+            continue;
+        }
+        auto x=[&](int i){return area.left+i%g.columns*(g.width+bx);};
+        auto y=[&](int i){return area.top+i/g.columns*(g.height+by);};
+        vector<string> errors(jobs.size()),blocked(jobs.size());
+        int stable=0;
+        for(int pass=0;pass<16;++pass){
+            if(pass==0||pass==5||pass==10){
+                for(int i=0;i<int(jobs.size());++i){
+                    auto& w=jobs[i].window;RECT r{};
+                    if(api.measure(w,r))api.move(w,x(i),y(i),g.width+r.right-r.left-w.w,g.height+r.bottom-r.top-w.h);
+                }
             }
+            api.wait(pass?110:220);
+            bool ok=true;
+            for(int i=0;i<int(jobs.size());++i){
+                auto& w=jobs[i].window;RECT r{};DWORD pid=0;
+                errors[i].clear();blocked[i].clear();
+                if(!api.measure(w,r))errors[i]="окно недоступно или изменился PID";
+                else if(std::abs(w.w-g.width)>2||std::abs(w.h-g.height)>2)
+                    errors[i]="размер "+std::to_string(w.w)+" × "+std::to_string(w.h)+", требуется "+
+                        std::to_string(g.width)+" × "+std::to_string(g.height);
+                else if(abs(r.left-x(i))>2||abs(r.top-y(i))>2||w.x<area.left||w.y<area.top||
+                        w.x+w.w>area.right||w.y+w.h>area.bottom)errors[i]="окно вне ячейки";
+                else if(!api.clear(w,pid))blocked[i]="перекрыто другим окном · PID "+std::to_string(pid);
+                if(!errors[i].empty()||!blocked[i].empty())ok=false;
+            }
+            stable=ok?stable+1:0;
+            if(stable>=2)return;
         }
-        Sleep(pass?125:250);
-        string error;
-        for(auto& j:jobs){
-            auto w=identify(handle(j.window));
-            string label="Окно №"+std::to_string(j.opt.slot)+" · ";
-            if(!w.id||w.pid!=j.window.pid)error=label+"недоступно, обновите окна";
-            else if(std::abs(w.w-g.width)>2||std::abs(w.h-g.height)>2)
-                error=label+"размер "+std::to_string(w.w)+" × "+std::to_string(w.h)+
-                    ", требуется "+std::to_string(g.width)+" × "+std::to_string(g.height);
-            else if(w.x<area.left||w.y<area.top||w.x+w.w>area.right||w.y+w.h>area.bottom)
-                error=label+"выходит за рабочую область";
-            else if(DWORD pid=0;!visible(w,&pid))error=label+"перекрыто другим окном · PID "+std::to_string(pid);
-            if(!error.empty())break;
-            j.window=w;
-        }
-        if(error.empty())return;
-        if(pass==15)throw Lost(error);
+        // Exclude a broken frame before blaming healthy windows underneath it.
+        bool geometry=std::any_of(errors.begin(),errors.end(),[](auto& e){return !e.empty();});
+        if(!geometry&&std::all_of(blocked.begin(),blocked.end(),[](auto& e){return e.empty();}))return;
+        size_t index=0;
+        drop([&](Job&){return (geometry?errors:blocked)[index++];});
     }
+}
+}
+bool prepareGridWindow(Window w,int slot,const Logger& log,const std::atomic<bool>* stop){
+    gridCheck(stop);
+    auto h=handle(w);
+    auto valid=[&]{auto current=identify(h);return current.id&&current.pid==w.pid;};
+    if(!valid())return false;
+    if(!framed(h)){
+        if(!fullscreen(h))return false;
+        if(GetForegroundWindow()!=h)SetForegroundWindow(h);
+        for(int i=0;i<12&&GetForegroundWindow()!=h;++i)gridWait(25,stop);
+        gridWait(60,stop);
+        if(!valid())return false;
+        if(!framed(h)){
+            if(!fullscreen(h)||down(VK_CONTROL)||down(VK_SHIFT)||down(VK_MENU)||down(VK_LWIN)||
+               down(VK_RWIN)||down(VK_F11)||down(VK_LBUTTON)||down(VK_RBUTTON))return false;
+            INPUT keys[2]{};
+            for(auto& k:keys){k.type=INPUT_KEYBOARD;k.ki.wVk=VK_F11;k.ki.wScan=WORD(MapVirtualKeyW(VK_F11,MAPVK_VK_TO_VSC));}
+            keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
+            gridCheck(stop);
+            if(GetForegroundWindow()!=h)return false;
+            UINT sent=SendInput(2,keys,sizeof(INPUT));
+            if(sent==1)SendInput(1,keys+1,sizeof(INPUT));
+            if(sent!=2)return false;
+            log(slot,"Автосетка · F11 отправлена, жду рамку окна");
+        }
+    }
+    bool restored=false;
+    for(int i=0;i<32;++i){
+        if(valid()&&framed(h)){
+            if(!IsZoomed(h)){
+                if(i==0&&!restored)return true;
+                gridWait(100,stop);
+                if(valid()&&framed(h)&&!IsZoomed(h))return true;
+            }else if(!restored){ShowWindowAsync(h,SW_RESTORE);restored=true;}
+        }
+        gridWait(60,stop);
+    }
+    return false;
+}
+void tileWindows(vector<Job>& jobs,const Logger& log,const std::atomic<bool>* stop){
+    NativeGrid api{stop};
+    arrangeGrid(jobs,log,api);
+    if(log)log(0,"Автосетка · проверено окон "+std::to_string(jobs.size()));
+}
+bool gridSelfTest(){
+    struct Fake {
+        Window windows[7]{};
+        int moves[7]{},reject=0,stuck=0,hidden=0,delay=0,width=2560,height=1400;
+        bool cancel=false;
+        void wait(int){if(cancel)throw Stopped{};}
+        bool prepare(const Job& j,const Logger&){return j.opt.slot!=reject;}
+        bool work(Window,RECT& r){r={0,0,width,height};return true;}
+        bool measure(Window& w,RECT& r){
+            if(w.pid!=windows[w.id].pid)return false;
+            w=windows[w.id];r={w.x-8,w.y-31,w.x+w.w+8,w.y+w.h+8};return true;
+        }
+        void move(Window w,int x,int y,int width,int height){
+            int n=int(w.id);++moves[n];
+            if(n==stuck||(n==delay&&moves[n]==1))return;
+            windows[n]={w.id,w.pid,x+8,y+31,width-16,height-39};
+        }
+        bool clear(Window w,DWORD&){return int(w.id)!=hidden;}
+    };
+    for(int test=0;test<8;++test){
+        Fake api;
+        vector<Job> jobs;
+        for(int i=1;i<=6;++i){
+            Job j{};j.opt.slot=i;j.opt.infinite=i%2;j.opt.level=i;
+            j.window=api.windows[i]={uintptr_t(i),DWORD(100+i),8,31,1200,700};
+            jobs.push_back(j);
+        }
+        if(test==1)api.reject=3;
+        if(test==2)api.stuck=3;
+        if(test==3)api.hidden=3;
+        if(test==4)api.delay=3;
+        if(test==5)api.windows[3].pid++;
+        if(test==6)api.cancel=true;
+        if(test==7){api.width=1920;api.height=1040;jobs.resize(4);}
+        bool partial=test==1||test==2||test==3||test==5;
+        int skipped=0;
+        try{arrangeGrid(jobs,[&](int slot,const string&){skipped=slot;},api);}
+        catch(Stopped&){if(test==6)continue;return false;}
+        catch(...){return false;}
+        if(test==6||jobs.size()!=(partial?5u:test==7?4u:6u)||skipped!=(partial?3:0))return false;
+        if(((test==1||test==5)&&api.moves[3])||(test==4&&api.moves[3]<2))return false;
+        for(auto& j:jobs){
+            int n=j.opt.slot;
+            if((partial&&n==3)||j.window.pid!=DWORD(100+n)||j.opt.level!=n||j.opt.infinite!=bool(n%2)||
+               j.window.w<800||j.window.h<450||j.window!=api.windows[n])return false;
+        }
+    }
+    fprintf(stderr,"RC13.3: grid 6/6, isolated failures, retry, PID swap, End, 1080p OK\n");
+    return true;
 }
 vector<Window> enumerate(){
     vector<Window> windows;

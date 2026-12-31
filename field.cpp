@@ -60,6 +60,7 @@ struct School::Impl {
     std::deque<Example> samples;
     std::unordered_set<uint32_t> keys;
     int cursor=0,pending=0;
+    int ranked=0,changed=0;
     bool done=false,warned=false;
     std::thread worker;
     Impl(const std::filesystem::path& data,Logger out):log(out){
@@ -185,6 +186,7 @@ void School::order(const Map& m,const Plan& plan,vector<P>& sites,const vector<P
     }
     struct Rank {P point;double merit;};
     vector<Rank> order;
+    double baseline=-1e9;P withoutNet{};
     for(int i=0;i<n;i++){
         P q=sites[i];
         double road=0,free=0;
@@ -195,7 +197,8 @@ void School::order(const Map& m,const Plan& plan,vector<P>& sites,const vector<P
             if(!near({x,y},units,radius*.76))free++;
         }
         double prob=model.predict(m.input(q));
-        double quality=(std::abs(prob-.5)<.09?0:(prob-.5))*(misses?9:17);
+        double neural=(std::abs(prob-.5)<.09?0:(prob-.5))*(misses?9:17);
+        double quality=0;
         quality+=std::min(11.,road*.14)+std::min(7.,free*.16);
         int fresh=0;
         for(auto p:openPath)if(dist(p,q)<=radius)++fresh;
@@ -204,10 +207,18 @@ void School::order(const Map& m,const Plan& plan,vector<P>& sites,const vector<P
         quality+=near(q,units,11)?-9:near(q,units,25)?2:0;
         for(auto g:plan.gates)if(g.exit&&dist(g.contact,q)<radius&&!near(g.contact,units,radius))
             quality+=opt.infinite?6:5;
-        order.push_back({q,quality-i*.58});
+        quality-=i*.58;
+        if(quality>baseline){baseline=quality;withoutNet=q;}
+        order.push_back({q,quality+neural});
     }
     std::stable_sort(order.begin(),order.end(),[](auto& a,auto& b){return a.merit>b.merit;});
     for(int i=0;i<n;i++)sites[i]=order[i].point;
+    // Counts only the contribution to ranking, before any click or purchase.
+    ++d->ranked;
+    if(sites.front()!=withoutNet)++d->changed;
+    if(d->log&&(d->ranked==1||d->ranked%20==0))
+        d->log(0,"Поле · сеть изменила первую рекомендацию "+std::to_string(d->changed)+
+            " из "+std::to_string(d->ranked)+" сравнений до проверки места");
 }
 int School::check(){
     QTemporaryDir tmp;

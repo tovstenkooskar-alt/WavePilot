@@ -697,6 +697,7 @@ int testSessions(const std::filesystem::path& data){
         }
         run(six,jobs,six.stop,[](int,const string&){},{});
         if(six.built.size()!=6)return 350;
+        fprintf(stderr,"RC12: six different windows clicked their first site in simulated play on 1.1\n");
     }
     if(std::filesystem::exists(data/"win401.raw")&&std::filesystem::exists(data/"side4512-2-7.raw")){
         // Unknown locale: no English heading or prompt. Preserve the captured
@@ -777,6 +778,564 @@ int testSessions(const std::filesystem::path& data){
         string backend()override{return "replay";}
     } replay;
     {
+        lobby::WinterView bad;bad.clear=bad.stable=bad.blue=true;
+        lobby::WinterRoute walk;
+        string same(280,'C');
+        for(int k=1;k<=3;k++){
+            auto move=walk.steer(bad,same,k,0,true,{1,185,"teacher"});
+            if((move.mask&1)||(k==3&&!(move.mask&4)))return 1905;
+        }
+        lobby::WinterRoute peer;
+        if(peer.steer(bad,same,4,0,true,{}).mask&4)return 1906;
+        bad.blue=false;bad.x=199;bad.gate=true;bad.width=27;
+        if(walk.steer(bad,same,5,0,false,{}).mask!=1)return 1907;
+        lobby::School school;school.demos.clips.resize(3);
+        Session a(replay,two,[](int,const string&){},nullptr,{});
+        a.route.school=&school;a.route.zone=lobby::snow;
+        a.taught({1,lobby::snow,now()+3});a.taught({1,lobby::snow,now()+3});
+        a.gradeRoute(true,lobby::snow,true);
+        a.taught({2,lobby::snow,now()+3});a.finishLeg(lobby::snow,true);
+        a.finishLeg(lobby::snow,false);
+        if(school.demos.crossings[1][lobby::snow].attempts!=1||
+           school.demos.crossings[2][lobby::snow].passed!=1||
+           school.demos.preference(2,lobby::snow)<1||school.demos.preference(2,lobby::room)!=0)return 1908;
+    }
+    auto rc9Frame=[](QString name)->Mat{
+        auto im=QImage(name).convertToFormat(QImage::Format_ARGB32);
+        if(im.isNull())return {};
+        return Mat(im.height(),im.width(),CV_8UC4,im.bits()).clone();
+    };
+    {
+        std::array<lobby::Walker,6> lanes;
+        for(auto& n:lanes){n.zone=lobby::snow;n.lobbySince=1;}
+        lobby::WinterView look;look.clear=look.stable=look.text=true;look.width=30;
+        // Real RC10 lane 2, corrected by only 4-5 pixels per visit.
+        double t=165;
+        for(int x:{136,141,145,149,153,157,161,167,171,174}){
+            look.x=x;
+            auto& lane=lanes[1];
+            lane.stairs.observe(look,t);
+            auto move=lane.winter.steer(look,string(280,char(x/2)),t,0,false,{});
+            if(move.mask!=3||move.ms<120||lane.expired(t))return 2101;
+            t+=4;
+        }
+        for(int k=0;k<6;k++)if(lanes[k].expired(t)!=(k!=1))return 2102;
+        {
+            lobby::WinterRoute fast;
+            auto moving=look;moving.x=140;
+            auto start=fast.steer(moving,string(280,'A'),10,0,false,{});
+            fast.lastMask=start.mask;moving.x=146;
+            auto next=fast.steer(moving,string(280,'N'),14,0,false,{});
+            if(start.mask!=3||next.mask!=3||next.ms<=start.ms||next.ms>236)return 2201;
+            fast.lastMask=3;moving.blue=true;
+            if(fast.steer(moving,string(280,'W'),17,0,false,{}).mask&1)return 2202;
+            moving.blue=false;moving.x=198;moving.width=35;
+            lobby::WinterRoute lane;
+            auto forward=lane.steer(moving,string(280,'L'),10,0,false,{});
+            lane.lastMask=forward.mask;moving.width=40;
+            auto second=lane.steer(moving,string(280,'Y'),13,0,false,{});
+            if(second.mask!=1||second.ms<=forward.ms||second.ms>280)return 2203;
+            lane.lastMask=1;moving.width=44;
+            auto stride=lane.steer(moving,string(280,'Q'),15,0,false,{});
+            if(stride.mask!=1||stride.ms!=300)return 2331;
+            moving.stable=false;
+            if(lane.steer(moving,string(280,'Z'),16,0,false,{}).mask)return 2204;
+            fprintf(stderr,"RC12: verified progress %d -> %d ms, straight %d -> %d ms; pad and unstable frame stopped\n",
+                start.ms,next.ms,forward.ms,second.ms);
+        }
+        auto& n=lanes[1];
+        for(int k=0;k<20;k++)n.stairs.observe(look,t+k*4);
+        if(!n.expired(t+80))return 2103;
+        look.gate=true;look.text=false;look.stairWidth=look.width=58;look.x=196;
+        for(double at:{300.,360.,450.}){
+            n.stairs.observe(look,at);
+            if(n.expired(at+10))return 2104;
+        }
+        n.zone=lobby::plaza;if(!n.expired(452))return 2105;
+        n.zone=lobby::snow;look.blue=true;n.stairs.observe(look,452);
+        if(!n.expired(452))return 2106;
+        Job endless=two;endless.opt.infinite=true;
+        Session combat(replay,endless,[](int,const string&){},nullptr,{});
+        combat.units.emplace_back(P(122,63),114);
+        combat.units.emplace_back(P(133,68),114);
+        for(int seconds:{4,8,16,32,60,60})
+            if(combat.units.front().deferUnreadable(now())!=seconds||combat.upgradeTarget(34243)!=1)return 2107;
+        combat.failedBuild({184,10000},{213,74},14);combat.refreshSites(now()+95);
+        if(!combat.failed.empty())return 2108;
+        combat.failedBuild({184,10000},{213,74},14);combat.refreshSites(now()+150);
+        if(combat.failed.empty())return 2109;
+        combat.clearSites();if(!combat.unpaidSites.empty())return 2110;
+        fprintf(stderr,"RC11: six isolated timers, slow alignment, stalled sign, stairs, battle retry limits OK\n");
+    }
+    {
+        QTemporaryDir tmp;
+        if(!tmp.isValid())return 2320;
+        StrongOpenings store;store.file=std::filesystem::path(tmp.path().toStdWString())/"examples.txt";
+        field::Input x{};x[275]=.12f;x[273]=.3f;
+        auto good=StrongOpenings::encode({105,65},x);
+        if(store.remember({good},3)||!store.remember({good},43))return 2321;
+        StrongOpenings copy;copy.read(store.file);
+        if(copy.items.size()!=1||!StrongOpenings::similar(good,copy.items.front()))return 2322;
+        x[275]=0;x[285]=.12f;
+        if(StrongOpenings::similar(good,StrongOpenings::encode(good.q,x)))return 2323;
+    }
+    if(qEnvironmentVariableIsSet("WP_RC13_SEED")){
+        StrongOpenings saved;
+        saved.read(std::filesystem::path(qEnvironmentVariable("WP_RC13_SEED").toStdWString()));
+        if(saved.items.size()!=6)return 2326;
+        for(int i=0;i<6;i++){
+            const auto& spot=saved.items[i];
+            if(spot.wave!=(i<3?43:53)||!StrongOpenings::similar(spot,spot)||
+               StrongOpenings::similar(spot,saved.items[(i+3)%6]))return 2327;
+        }
+        fprintf(stderr,"RC13: two independent Endless openings, 3 sites each, no cross-match\n");
+    }
+    if(qEnvironmentVariableIsSet("WP_RC13_LOSS")){
+        for(int i=0;i<12;++i){
+            auto frame=rc9Frame(qEnvironmentVariable("WP_RC13_LOSS")+QString("/window-6-%1.png").arg(i));
+            if(frame.empty())return 2314;
+            for(auto size:{cv::Size(800,600),cv::Size(960,540),cv::Size(1280,720),cv::Size(1920,1080)}){
+                Mat image;cv::resize(frame,image,size);
+                auto end=outcome(image);
+                if(i<=4||i>=10){
+                    if(end.state!=Outcome::loss||dist(end.yes,{136,152})>2)return 2315;
+                    Replay input;input.frame=image;
+                    Job repeat=two;repeat.opt.loss=true;
+                    Session ru(input,repeat,[](int,const string&){},nullptr,{});ru.shared=true;
+                    ru.retry(end);
+                    if(input.clicks.size()!=1||dist(input.clicks[0],{130,152})>2)return 2324;
+                    if(i==0){
+                        input.clicks.clear();
+                        Session gone(input,repeat,[](int,const string&){},nullptr,{});gone.shared=true;
+                        input.onAim=[&](P){input.frame=Mat::zeros(image.size(),image.type());};
+                        gone.retry(end);
+                        if(!input.clicks.empty())return 2325;
+                    }
+                }else if(end.yes.x)return 2316;
+            }
+            if(i==0)for(Rect box:{Rect(490,437,125,44),Rect(375,447,65,17),Rect(310,370,340,50)}){
+                Mat neg=frame.clone();neg(box).setTo(cv::Scalar(34,34,34,255));
+                if(outcome(neg).yes.x)return 2317;
+            }
+        }
+        fprintf(stderr,"RC13: RU replay 7 x 4, loading/battle 5 x 4, missing controls x 3 OK\n");
+    }
+    if(qEnvironmentVariableIsSet("WP_RC11_NINE")&&qEnvironmentVariableIsSet("WP_RC11_TEN")){
+        auto shot=[&](int rc,const char* name){
+            return rc9Frame(qEnvironmentVariable(rc==9?"WP_RC11_NINE":"WP_RC11_TEN")+
+                "/diagnostics/window-"+QString::fromLatin1(name)+".png");
+        };
+        auto observe=[](const Mat& frame){
+            auto m=lobby::normalize(frame);lobby::Walker w;w.zone=lobby::snow;
+            auto at=w.local(m,lobby::describe(m));
+            return lobby::WinterView::see(m,m,at,lobby::winterSign(m),false);
+        };
+        for(auto name:{"5-4","6-2"}){
+            auto f=shot(9,name);if(f.empty())return 2111;
+            for(auto size:{cv::Size(800,600),cv::Size(960,540),cv::Size(1280,720)}){
+                Mat sample;cv::resize(f,sample,size);
+                auto v=observe(sample);
+                lobby::Walker lane;lane.zone=lobby::snow;lane.lobbySince=1;lane.stairs.observe(v,288);
+                auto move=lane.winter.steer(v,lobby::describe(lobby::normalize(sample)),288,0,false,{});
+                fprintf(stderr,"RC11: stairs %s %dx%d x%d width%d mask%d\n",name,size.width,size.height,v.x,v.stairWidth,move.mask);
+                if(!v.atSteps()||lane.expired(289)||move.mask!=1)return 2112;
+            }
+        }
+        for(auto name:{"5-2","5-6","5-11","1-1","3-5"}){
+            auto f=shot(9,name);if(f.empty()||observe(f).atSteps()||home::homeTour(f))return 2113;
+        }
+        for(auto name:{"1-0","2-0","2-2"}){
+            auto f=shot(10,name);if(f.empty())return 2114;
+            auto view=observe(f);
+            lobby::Walker lane;lane.zone=lobby::snow;lane.lobbySince=1;lane.stairs.observe(view,178);
+            if(!view.text||lane.expired(190)||!lane.expired(222))return 2115;
+        }
+        auto side=shot(10,"4-3"),shop=shot(10,"4-1");
+        if(side.empty()||shop.empty())return 2116;
+        auto angle=observe(side);
+        fprintf(stderr,"RC11: side stairs cue %d, shop cue %d\n",angle.turnHint,observe(shop).turnHint);
+        if(angle.turnHint!=128||observe(shop).turnHint)return 2117;
+        lobby::WinterRoute nav;
+        if(nav.steer(angle,lobby::describe(lobby::normalize(side)),100,0,false,{}).mask!=128)return 2118;
+        auto tour=shot(9,"4-7");
+        if(tour.empty()||!home::homeTour(tour))return 2119;
+        auto missing=tour.clone();missing(Rect(740,343,187,45)).setTo(cv::Scalar(10,10,10,255));
+        if(home::homeTour(missing))return 2120;
+        Job managed=two;managed.opt.infinite=managed.opt.transit=true;
+        int requests=0;bool owner=false;
+        managed.recover=[](Window){return std::optional<Window>{};};
+        managed.confirmClose=[&](Window w){return owner&&w==two.window;};
+        managed.closeFault=[&](Window w){if(w!=two.window)return false;++requests;return true;};
+        // Force both timers past their limits before the first full travel()
+        // call. No previously cached sign, stair watch or teacher is available.
+        for(int slot=1;slot<=6;++slot){
+            struct StepReplay:Replay{
+                int mask=0;
+                void walk(int k,int)override{mask=k;}
+                void view(int,int,int)override{mask=-1;}
+            } screen;
+            auto f=shot(9,slot%2?"5-4":"6-2");
+            cv::resize(f,screen.frame,{800,600});
+            auto j=managed;j.opt.slot=slot;j.opt.rejoin=true;
+            Session trial(screen,j,[](int,const string&){},nullptr,{});
+            trial.route.active=true;trial.route.zone=lobby::snow;
+            trial.route.lobbySince=trial.route.entered=now()-250;
+            bool handled=trial.travel(screen.frame);
+            if(!handled||screen.mask!=1||requests||trial.closeSent||trial.route.expired(now())||
+               !screen.clicks.empty()){
+                fprintf(stderr,"RC11: timer trace slot %d handled %d mask %d close %d zone %d guard %d\n",
+                    slot,handled,screen.mask,requests,trial.route.zone,trial.route.approachingSteps(now()));
+                return 2124;
+            }
+        }
+        fprintf(stderr,"RC11: all 6 timer replays walked after 250s, zero close requests\n");
+        Replay ui;ui.frame=tour;
+        Session test(ui,managed,[](int,const string&){},nullptr,{});
+        test.closeSent=now()-7;test.travel(tour);if(requests)return 2121;
+        owner=true;ui.frame=missing;test.travel(tour);if(requests)return 2122;
+        ui.frame=tour;test.travel(tour);test.travel(tour);
+        if(requests!=1||!test.homeClose||!ui.clicks.empty())return 2123;
+        fprintf(stderr,"RC11: Home tour, owner, stale frame and single retry OK\n");
+    }
+    if(qEnvironmentVariableIsSet("WP_RC10_PAIR")){
+        auto pair=rc9Frame(qEnvironmentVariable("WP_RC10_PAIR"));
+        auto tree=rc9Frame(qEnvironmentVariable("WP_RC10_TREE"));
+        if(pair.cols<1614||pair.rows<630||tree.cols<787||tree.rows<610)return 2010;
+        int n=0;
+        for(auto f:{pair(Rect(0,31,798,599)),pair(Rect(814,31,800,599)),tree(Rect(4,20,783,590))}){
+            ++n;
+            for(int width:{800,1280,1920}){
+                Mat frame;cv::resize(f,frame,{width,width==800?600:width*9/16});
+                auto m=lobby::normalize(frame);auto desc=lobby::describe(m);
+                lobby::Walker lane;lane.zone=lobby::snow;
+                auto at=lane.local(m,desc);
+                auto v=lobby::WinterView::see(m,m,at,lobby::winterSign(m),false);
+                auto move=lane.winter.steer(v,desc,1,0,false,{1,175,"teacher"});
+                fprintf(stderr,"RC10: example %d width %d portal %d outdoors %d reverse %d mask %d\n",
+                    n,width,lobby::WinterView::sidePortal(m),lobby::outdoors(m),v.reverse,move.mask);
+                if(!v.reverse||move.mask!=v.reverse||move.ms!=295)return 2011;
+                lobby::WinterView door;door.clear=door.stable=door.text=true;door.x=200;door.width=32;
+                if(lane.winter.steer(door,desc,2,0,false,{}).mask!=1)return 2012;
+            }
+        }
+    }
+    if(qEnvironmentVariableIsSet("WP_CHAT_OPEN")){
+        for(auto name:{"WP_CHAT_OPEN","WP_CHAT_CLOSED"}){
+            auto f=rc9Frame(qEnvironmentVariable(name));
+            if(f.empty())return 1901;
+            for(double scale:{.9,1.,1.25,1.5}){
+                Mat a;cv::resize(f,a,{},scale,scale);
+                auto p=openBubble(a);
+                if((name==string("WP_CHAT_OPEN"))!=(p.x>0))return 1904;
+                fprintf(stderr,"RC9: %s %.2f = %d,%d\n",name,scale,p.x,p.y);
+            }
+        }
+    }
+    if(qEnvironmentVariableIsSet("WP_CHAT_OPEN")&&qEnvironmentVariableIsSet("WP_RC2_FIXTURES")){
+        auto src=rc9Frame(qEnvironmentVariable("WP_RC2_FIXTURES")+"/playing.png");
+        auto open=rc9Frame(qEnvironmentVariable("WP_CHAT_OPEN"));
+        auto closed=rc9Frame(qEnvironmentVariable("WP_CHAT_CLOSED"));
+        for(int w:{800,1280,1920}){
+            Replay screen;cv::resize(src,screen.frame,{w,w==800?600:w*9/16});
+            Session s(screen,two,[](int,const string&){},nullptr,{});
+            auto draw=[&](Mat icon){icon.copyTo(screen.frame(Rect(0,0,icon.cols,icon.rows)));s.chatDue=0;};
+            draw(open);
+            Mat original=screen.frame.clone();draw(closed);
+            if(s.hideChat(original,false)||!screen.clicks.empty())return 1919;
+            draw(open);
+            if(!s.hideChat(screen.frame,false)||screen.clicks.size()!=1)return 1920;
+            auto p=screen.clicks.front();
+            if(std::abs(p.x*w/320.-117)>3.1||std::abs(p.y*screen.frame.rows/180.-15)>3.1)return 1921;
+            draw(closed);
+            if(s.hideChat(screen.frame,false)||screen.clicks.size()!=1)return 1922;
+        }
+        fprintf(stderr,"RC9: chat: changed state cancelled, open clicked once, closed left alone at 800/1280/1920\n");
+    }
+    if(auto dir=qEnvironmentVariable("WP_RC9_LOBBY");!dir.isEmpty()){
+        for(int id:{3,5,6}){
+            auto f=rc9Frame(dir+"/diagnostics/window-"+QString::number(id)+"-0.png");
+            if(f.empty())return 1902;
+            auto m=lobby::normalize(f);auto d=lobby::describe(m);
+            lobby::Walker w;w.zone=lobby::snow;
+            auto at=w.local(m,d);
+            auto view=lobby::WinterView::see(m,m,at,lobby::winterSign(m),false);
+            auto move=w.winter.steer(view,d,1,0,at.cue==lobby::wrongPad||at.cue==lobby::avoid,{});
+            if(id==5){
+                if(!view.gate||std::abs(view.x-182)>9||!(move.mask&1))return 1915;
+                auto rejected=at;rejected.cue=lobby::wrongPad;
+                if(lobby::WinterView::see(m,m,rejected,{},false).gate)return 1916;
+            }else if(view.gate||(move.mask&1))return 1917;
+            int width=0,x=lobby::staircase(m,&width);
+            fprintf(stderr,"RC9: lobby %d x %d w %d cue %d clear %d blue %d tree %d path %d side %d text %d gate %d return %d crate %d\n",
+                id,x,width,int(at.cue),view.clear,view.blue,view.tree,view.path,view.side,view.text,view.gate,view.returning,view.crate);
+        }
+        Replay screen;screen.frame=rc9Frame(dir+"/diagnostics/window-2-6.png");
+        if(screen.frame.empty())return 1903;
+        // Diagnostic snapshots were stretched to 960x540. Restore the
+        // original game client dimensions before reading the digits.
+        cv::resize(screen.frame,screen.frame,{800,600},0,0,cv::INTER_LINEAR);
+        Session sc(screen,two,[](int,const string&){},nullptr,{});
+        sc.job.opt.field=sc.playing=sc.shared=sc.crowded=true;sc.started=now();
+        sc.units.push_back({{93,77},114});sc.units[0].verifiedPanel=true;
+        sc.panelIndex=0;sc.closing=sc.recheckFunds=sc.buildNext=true;sc.closeFailures=2;
+        auto p=panel(screen.frame);sc.tick();
+        if(balance(screen.frame)!=2895||p.price!=1800||screen.clicks.size()!=1||
+           screen.clicks[0]!=p.buy||!sc.upgradeTicket||sc.upgrades)return 1918;
+        fprintf(stderr,"RC9: closing cash %d price %d clicks %d ticket %d buy %d\n",balance(screen.frame),p.price,int(screen.clicks.size()),
+            int(bool(sc.upgradeTicket)),int(!screen.clicks.empty()&&screen.clicks.front()==p.buy));
+    }
+    {
+        struct Steps:Replay{int moves=0;void walk(int,int)override{++moves;}} s;
+        Session sc(s,two,[](int,const string&){},nullptr,{});
+        sc.playing=sc.job.opt.turn=true;sc.started=now();
+        s.frame=raw(data/"c96a.raw");auto a=analyze(s.frame,nullptr,true);
+        fprintf(stderr,"RC9: scout board %d hp %d vote %d entries %d road %d scout %d\n",board(s.frame),healthPercent(s.frame),vote(s.frame),a.entries(),cv::countNonZero(a.road),int(sc.scout(s.frame,a)));
+        if(s.moves!=1||sc.scout(s.frame,a))return 1909;
+        sc.scoutDue=0;sc.units.push_back({{93,77},114});
+        if(sc.scout(s.frame,a))return 1910;
+        sc.units.clear();
+        if(sc.scout(s.frame,analyze(raw(data/"exit.raw"),nullptr,true)))return 1911;
+        if(!sc.scout(s.frame,a))return 1912;
+        sc.scoutDue=0;
+        if(sc.scout(s.frame,a)||s.moves!=2)return 1913;
+    }
+    {
+        // RC6 slot 3 turned, then consumed a teacher step on the very next
+        // visit. An occlusion may only rescan; when the caption leaves the
+        // screen the two posts and stairs must take over.
+        using Way=lobby::WinterRoute;
+        const string view(280,'C');
+        Way nav;
+        lobby::WinterView look;look.clear=look.stable=true;
+        look.x=99;look.width=30;look.text=true;
+        Way::Step bad{1,194,"teacher"};
+        if(nav.steer(look,view,10,0,false,bad).mask!=64)return 1801;
+        lobby::WinterView lost;lost.stable=lost.clear=true;
+        if(nav.steer(lost,view,13,0,false,bad).mask||!nav.locked()||
+           nav.steer(lost,view,16,0,false,bad).mask!=64)return 1802;
+        look.text=false;look.gate=true;look.x=196;look.width=58;look.clear=false;
+        if(nav.steer(look,view,19,0,false,bad).mask!=1||nav.phase!=Way::climb)return 1803;
+        look.clear=true;
+        if(nav.steer(look,view,22,2,false,bad).mask!=17||
+           !(nav.steer(look,view,25,2,false,bad).mask&10)||
+           !(nav.steer(look,view,28,2,false,bad).mask&4)||nav.locked())return 1804;
+        lost.blue=true;
+        if(nav.steer(lost,view,30,0,false,bad).mask&1)return 1805;
+        Way occluded;
+        lobby::WinterView dark;dark.stable=true;
+        if(occluded.steer(dark,view,2,0,false,bad).mask||
+           !(occluded.steer(dark,view,4,0,false,bad).mask&(64|128)))return 1817;
+        dark.stable=false;
+        if(occluded.steer(dark,view,6,0,false,bad).mask)return 1818;
+        Session trial(replay,two,[](int,const string&){},nullptr,{});
+        for(int i:{8,19}){
+            trial.lastWalk={1,lobby::snow,now()-56,1};trial.squareDecisions=i;
+            trial.gradeRoute(true,lobby::snow,true);
+            trial.gradeRoute(true,lobby::snow);
+        }
+        trial.lastWalk={1,lobby::snow,0,1};trial.squareDecisions=26;
+        trial.gradeRoute(true,lobby::snow);
+        if(trial.routeScores[1][lobby::snow].runs!=2||trial.routeScores[1][lobby::snow].passed!=2)return 1806;
+        fprintf(stderr,"RC7: hidden sign, stairs, blocked jump/side/retreat and delayed route credits OK\n");
+    }
+    if(std::filesystem::exists(data/"right15.raw")&&std::filesystem::exists(data/"left15.raw")){
+        // Feed real changes of view. These are replay decisions, not a closed
+        // loop simulation of Roblox physics. Each client owns a different lock.
+        auto loadFrame=[&](bool left,int k){
+            std::ifstream f(data/(left?"left15.raw":"right15.raw"),std::ios::binary);
+            Mat m(300,400,CV_8UC4);
+            if(!f.seekg(k*480000).read((char*)m.data,480000))throw Lost("winter sample");
+            return m;
+        };
+        struct Walk:Replay{
+            int mask=0;
+            void walk(int k,int ms)override{
+                if(ms<20||ms>320)throw Lost("winter duration");
+                mask=k;
+            }
+            void view(int,int,int)override{mask=-1;}
+        };
+        for(int slot=1;slot<=6;++slot){
+            Walk sim;Job job=two;job.opt.slot=slot;job.opt.transit=job.opt.infinite=true;
+            Session client(sim,job,[](int,const string&){},nullptr,{});
+            client.route.active=true;client.route.zone=lobby::snow;client.route.entered=now();
+            bool left=slot%3!=0;
+            auto frames=slot%3==0?vector<int>{26,27,30,32,33,34}:
+                slot%3==1?vector<int>{67,68,72,73,74,75}:vector<int>{99,100,101,102,103,104};
+            for(int k:frames){
+                sim.mask=0;sim.frame=loadFrame(left,k);
+                if(!client.travel(sim.frame)||!sim.clicks.empty())return 1807;
+                if((k==26||k==27||k==67||k==68)&&(sim.mask&1))return 1808;
+                if(k==frames.back()&&(!(sim.mask&1)||!client.route.winter.locked())){
+                    fprintf(stderr,"RC7: top of stairs %d, mask %d, zone %d, lock %d\n",
+                        k,sim.mask,client.route.zone,client.route.winter.x);
+                    return 1809;
+                }
+            }
+            sim.mask=0;sim.frame=loadFrame(false,36);
+            if(!client.travel(sim.frame)||sim.mask||!sim.clicks.empty())return 1810;
+            for(int k:{38,39,40,43,43}){
+                sim.frame=loadFrame(false,k);
+                if(!client.travel(sim.frame))return 1811;
+            }
+            if(client.route.zone!=lobby::room||client.route.winter.locked()||sim.clicks.size()!=1||
+               dist(sim.clicks.front(),{142,139})>4)return 1812;
+            client.newConnection();
+            if(client.route.zone!=lobby::unknown||client.route.starts||client.route.winter.locked())return 1813;
+        }
+        fprintf(stderr,"RC7: 6 isolated replays, 3 stair sequences plus same teleport, hall and START, no duplicate clicks\n");
+    }
+    {
+        using Bank=lobby::Demonstrations;
+        string a(280,'C'),b(280,'D'),c(280,'E'),other(280,'M');
+        Bank bank;Bank::Cursor cursor;Bank::Trail trail;
+        for(auto first:{a,other})bank.clips.push_back({
+            {lobby::snow,1,125,0,0,0,first,b},{lobby::snow,1,125,0,0,0,b,c},
+            {lobby::snow,first==a?2:8,120,0,0,0,c,c}});
+        trail.observe(lobby::snow,a);trail.observe(lobby::snow,b);trail.observe(lobby::snow,c);
+        auto pick=bank.sequence(cursor,trail);
+        if(!pick||pick->mask!=2)return 1822;
+        trail.observe(lobby::room,c);
+        if(bank.sequence(cursor,trail))return 1823;
+        lobby::WinterRoute route;lobby::WinterView obs;
+        obs.stable=obs.clear=obs.text=true;obs.x=196;obs.width=39;
+        auto move=route.steer(obs,a,1,0,false,{});
+        route.remember(move,a);obs.x=-1;obs.text=false;
+        if(route.steer(obs,b,2,0,false,{}).mask||route.steer(obs,b,3,0,false,{}).mask!=4||
+           route.steer(obs,a,4,0,false,{}).mask)return 1824;
+        lobby::Walker hall;hall.zone=lobby::room;
+        Mat m(300,400,CV_8UC4,cv::Scalar(40,40,40,255));
+        for(int x:{110,123,136,150,165,174})hall.follow({lobby::room,x,{},0,38,0,lobby::entrance,160},a,m);
+        if(hall.guide.flat||hall.guide.lock.x!=174)return 1825;
+        fprintf(stderr,"RC8: sequence disambiguation, bounded reversal and hall alignment OK\n");
+    }
+    if(auto dir=qEnvironmentVariable("WP_RC8_LOBBY");!dir.isEmpty()){
+        lobby::Demonstrations demos;
+        if(!demos.load(std::filesystem::path(dir.toStdWString())/"teacher-endless-v1.txt")||demos.clips.size()!=8)return 1826;
+        int clips=0,steps=0,angles=0,matched[2]{};
+        for(int i=0;i<8;i++){
+            lobby::Demonstrations::Trail trail;
+            bool found[2]{};
+            for(auto& step:demos.clips[i]){
+                if(step.zone!=lobby::snow&&step.zone!=lobby::room)continue;
+                trail.observe(step.zone,step.before);
+                if(trail.older.empty())continue;
+                lobby::Demonstrations::Cursor cur;
+                auto hit=demos.sequence(cur,trail);
+                if(hit==&step){
+                    ++steps;angles+=!!(hit->dx||hit->dy||hit->wheel);
+                    found[step.zone==lobby::room]=true;
+                }
+            }
+            matched[0]+=found[0];matched[1]+=found[1];clips+=found[0]&&found[1];
+        }
+        fprintf(stderr,"RC8: teacher self-match snow %d/8 hall %d/8, %d steps including %d camera\n",matched[0],matched[1],steps,angles);
+        if(clips!=8||!angles)return 1827;
+        // For each new recording, hide that whole route and compare the
+        // resulting suggestions with the recorded input, before motion guards.
+        for(int mode=0;mode<2;++mode){
+            int keys=0,turns=0,walkSamples=0,cameraSamples=0;
+            for(int i=3;i<8;i++){
+                auto other=demos;other.clips.erase(other.clips.begin()+i);
+                lobby::Demonstrations::Trail trail;
+                for(auto& step:demos.clips[i]){
+                    if(step.zone!=lobby::snow)continue;
+                    trail.observe(step.zone,step.before);
+                    if(trail.older.empty())continue;
+                    lobby::Demonstrations::Cursor cur;
+                    auto hit=mode?other.squareHint(cur,trail):other.predict(cur,lobby::snow,trail.current,true);
+                    if(step.mask){++walkSamples;keys+=hit&&hit->mask==step.mask;}
+                    else{
+                        ++cameraSamples;
+                        turns+=hit&&!hit->mask&&(step.dx*hit->dx+step.dy*hit->dy>0||step.wheel*hit->wheel>0);
+                    }
+                }
+            }
+            fprintf(stderr,"RC8: held-out %s keys %d/%d camera direction %d/%d\n",
+                    mode?"hybrid":"single",keys,walkSamples,turns,cameraSamples);
+        }
+        lobby::School pool;
+        pool.demos=demos;
+        int tile=0;
+        for(int k=1;k<4096;++k)if(lobby::Approach::ground[k]>lobby::Approach::ground[tile])tile=k;
+        Mat floor(300,400,CV_8UC4,cv::Scalar((tile>>8)*16,((tile>>4)&15)*16,(tile&15)*16,255));
+        int used=0;
+        for(int i=0;i<8;i++){
+            lobby::Walker lane;lane.zone=lobby::room;lane.school=&pool;
+            for(auto& step:demos.clips[i]){
+                if(step.zone!=lobby::room)continue;
+                lane.views.observe(lobby::room,step.before);
+                if(!lane.views.older.empty()&&step.mask==1){
+                    lane.guide={};
+                    auto cmd=lane.follow({lobby::room,200,{},0,45,0,lobby::entrance,160},step.before,floor);
+                    if(lane.hallLesson&&lane.pupil.clip==i&&cmd.mask==1){++used;break;}
+                }
+            }
+        }
+        fprintf(stderr,"RC8: hall movement accepted on %d/8 teacher sequences with clear synthetic floor\n",used);
+        if(used!=8)return 1831;
+        for(int id:{1,2,3,4,5}){
+            auto img=QImage(dir+"/diagnostics/window-"+QString::number(id)+"-0.png").convertToFormat(QImage::Format_ARGB32);
+            if(img.isNull())return 1828;
+            auto m=lobby::normalize(Mat(img.height(),img.width(),CV_8UC4,img.bits()));
+            auto desc=lobby::describe(m);
+            lobby::Walker w;w.zone=lobby::snow;
+            auto at=w.local(m,desc);
+            auto view=lobby::WinterView::see(m,m,at,lobby::winterSign(m),false);
+            auto step=w.winter.steer(view,desc,1,0,at.cue==lobby::wrongPad||at.cue==lobby::avoid,{});
+            fprintf(stderr,"RC8: sample %d sign %d gift side %d action %d\n",id,view.text,view.giftSide,step.mask);
+            if(id==2){
+                auto prev=lobby::WinterView::see(m,m,at,{},true);
+                if(prev.gate)return 1832;
+            }
+            if(id==5&&(!view.text||step.mask!=2||!w.winter.locked()||!view.giftSide))return 1829;
+            if((id==3||id==4)&&((step.mask&1)||view.giftSide))return 1830;
+            if(id==5){
+                struct Gift:Replay{int mask=0;void walk(int k,int)override{mask=k;}} screen;
+                screen.frame=Mat(img.height(),img.width(),CV_8UC4,img.bits()).clone();
+                Job job=two;job.opt.transit=job.opt.infinite=true;
+                Session client(screen,job,[](int,const string&){},nullptr,{});
+                client.route.active=true;client.route.zone=lobby::snow;
+                client.route.entered=now();client.route.school=&pool;
+                if(!client.travel(screen.frame)||screen.mask!=2||!client.route.winter.locked())return 1833;
+            }
+        }
+    }
+    if(auto dir=qEnvironmentVariable("WP_RC7_LOBBY");!dir.isEmpty()){
+        for(int id:{1,4,5,6}){
+            auto img=QImage(dir+"/diagnostics/window-"+QString::number(id)+"-0.png").convertToFormat(QImage::Format_ARGB32);
+            if(img.isNull())return 1814;
+            for(int width:{800,960,1280,1920}){
+                Mat f;cv::resize(Mat(img.height(),img.width(),CV_8UC4,img.bits()),f,{width,width==800?600:width*9/16});
+                auto m=lobby::normalize(f);auto desc=lobby::describe(m);
+                lobby::Walker route;route.zone=lobby::snow;
+                auto at=route.local(m,desc);
+                auto obs=lobby::WinterView::see(m,m,at,lobby::winterSign(m),false);
+                auto move=route.winter.steer(obs,desc,1,0,at.cue==lobby::wrongPad||at.cue==lobby::avoid,{1,175,"teacher"});
+                if((move.mask&1)||!move.mask||route.winter.locked()||(id==4&&!obs.crate)||
+                   (id==1&&!obs.returning)||(id==5&&move.mask!=2)||(id==6&&!obs.blue)){
+                    fprintf(stderr,"RC7: negative %d width %d mask %d crate %d return %d cyan %d side %d\n",
+                        id,width,move.mask,obs.crate,obs.returning,obs.blue,obs.side);
+                    return 1815;
+                }
+                // The high-level controller must not override this protection.
+                struct Guard:Replay{
+                    int mask=0;
+                    void walk(int k,int)override{mask=k;}
+                } screen;
+                screen.frame=f;
+                Job guardJob=two;
+                guardJob.opt.slot=id;
+                guardJob.opt.transit=guardJob.opt.infinite=true;
+                Session client(screen,guardJob,[](int,const string&){},nullptr,{});
+                client.route.active=true;client.route.zone=lobby::snow;client.route.entered=now();
+                if(!client.travel(f)||!screen.clicks.empty()||!screen.mask||(screen.mask&1)||
+                   client.route.winter.locked())return 1819;
+            }
+        }
+        fprintf(stderr,"RC7: 4 RC6 failures x 4 sizes, no forward into To Lobby, box, tree or Christmas Pass\n");
+    }
+    {
         lobby::Walker route;route.zone=lobby::snow;
         if(!route.advanceOnce(lobby::plaza,30,true))return 1701;
         route.zone=lobby::plaza;route.leaveZone(lobby::snow,33);
@@ -810,7 +1369,7 @@ int testSessions(const std::filesystem::path& data){
                 if(string(id)=="2-0"){
                     lobby::Walker route;route.zone=lobby::snow;route.lobbySince=1;
                     route.entranceProgress(sign.width,180);
-                    if(std::abs(sign.x-250)>6||route.expired(182)||route.signedDoor(sign.x,sign.width).mask!=9)return 1709;
+                    if(std::abs(sign.x-250)>6||route.expired(182)||route.winter.steer(lobby::WinterView::see(m,m,route.local(m,lobby::describe(m)),sign,false),lobby::describe(m),181,0,false,{}).mask!=9)return 1709;
                 }else if(sign.x>=0)return 1710;
                 if(string(id)=="5-0"&&lobby::treeBypass(m)!=8)return 1711;
                 if(string(id)=="2-0"&&lobby::treeBypass(m))return 1712;
@@ -872,7 +1431,11 @@ int testSessions(const std::filesystem::path& data){
         for(int i=1;i<=75;i++)if(sim.stalledCard(m,i))return 1610;
         if(!sim.stalledCard(m,76)||sim.stalledCard(m,100))return 1611;
         sim.cardSince=now()-80;sim.cardLast=now();r.frame=card;
+        sim.waitingDisconnect=[](){return true;};
+        if(!sim.travel(card)||requests||sim.closeSent)return 1816;
+        sim.waitingDisconnect=[](){return false;};
         if(!sim.travel(card)||requests!=1)return 1612;
+        fprintf(stderr,"RC7: stalled load yields to confirmed disconnect and retries on release\n");
         Session broken(r,job,[](int,const string&){},nullptr,{});
         r.frame=error;
         if(!broken.travel(error)||requests!=1)return 1613;
@@ -987,6 +1550,11 @@ int testSessions(const std::filesystem::path& data){
         other.units.push_back({{93,77},114});other.upgrade(0,rich.frame);
         if(rich.clicks.size()!=1||rich.clicks.front()!=info.buy||!other.upgradeTicket||
            other.upgrades||sc.upgradeTicket||!sc.closing)return 1311;
+        r.clicks.clear();r.frame=rich.frame;sc.crowded=true;sc.closeFailures=2;sc.buildNext=true;
+        sc.units[0].next=0;sc.closeAfter=0;sc.started=now();
+        sc.tick();
+        fprintf(stderr,"RC9: delayed upgrade: %d attempts, ticket %d\n",int(r.clicks.size()),int(bool(sc.upgradeTicket)));
+        if(r.clicks.size()!=1||r.clicks.front()!=info.buy||!sc.upgradeTicket||sc.upgrades)return 1914;
     }
     if(std::filesystem::exists(data/"start15.raw")){
         Replay r;r.frame.create(711,1264,CV_8UC4);
@@ -1059,6 +1627,34 @@ int testSessions(const std::filesystem::path& data){
             if(lobby::queueDecision(outside,outside,at,lobby::room,true)!=Decision::leave||
                lobby::queueDecision(outside,outside,at,lobby::room,false)!=Decision::start)return 1175;
             if(lobby::queueDecision(lift,lift,inLift,lobby::snow,true)!=Decision::start)return 1176;
+            lobby::Walker looping;looping.zone=lobby::snow;looping.lobbySince=1;
+            looping.wrongSeries=3;looping.wrongAt=175;
+            if(looping.stillWrong(outside,outside,180)||!looping.stillWrong(outside,outside,189)||
+               looping.stillWrong(lift,lift,189)||looping.stillWrong(lift,outside,189)||
+               looping.stillWrong(outside,outside,230))return 2311;
+            looping.nearUntil=199;
+            if(looping.stillWrong(outside,outside,189))return 2312;
+            looping.exitStep=3;looping.wrongAt=now();
+            auto side=looping.leavePad();
+            if(!(side.mask&16)||side.ms>320||side.ms<20)return 2313;
+            {
+                auto selected=j;int requests=0;
+                selected.recover=[](Window){return std::optional<Window>{};};
+                selected.closeFault=[&](Window w){if(w!=selected.window)return false;++requests;return true;};
+                Session block(pad,selected,[](int,const string&){},nullptr,{});
+                block.route.active=true;block.route.zone=lobby::snow;
+                block.route.lobbySince=now()-190;block.route.wrongAt=now();
+                block.route.wrongSeries=2;
+                if(block.tryLegRestart(outside,outside)||requests)return 2328;
+                block.route.wrongSeries=3;
+                auto wrongFrame=pad.frame;
+                pad.frame=r.frame;
+                if(block.tryLegRestart(outside,outside)||requests)return 2329;
+                pad.frame=wrongFrame;
+                if(!block.tryLegRestart(outside,outside)||requests!=1||
+                   block.tryLegRestart(outside,outside)||requests!=1)return 2330;
+                fprintf(stderr,"RC13: wrong queue reset once, cancelled on last-frame lift change, sidestep %d ms\n",side.ms);
+            }
             Session q(pad,j,[](int,const string&){},nullptr,{});
             q.route.active=true;q.route.entered=now();q.route.zone=lobby::snow;
             if(!q.travel(pad.frame)||pad.clicks.size()!=1||dist(pad.clicks[0],{178,139})>3)return 911;
@@ -1440,24 +2036,41 @@ int testSessions(const std::filesystem::path& data){
     }
 
     if(std::filesystem::exists(data/"c96a.raw")){
-        Replay entrances;entrances.frame=raw(data/"c96a.raw");
-        Session s(entrances,two,[](int,const string&){},nullptr,{});
-        s.playing=s.shared=s.crowded=true;
-        s.started=now();s.history.hp=-1;s.job.opt.turn=true;
-        auto initial=s.viewOf(entrances.frame);
-        if(initial.exits()||initial.provisional||initial.usable(true))return 341;
-        s.started=now()-7;
-        auto late=s.viewOf(entrances.frame);
-        if(!late.provisional||late.exits()||!late.matches(late,true)||!s.ready(late))return 342;
-        auto other=late;other.defenseForks={{15,20}};
-        if(late.matches(other,true))return 343;
-        other=late;other.gates.front().exit=true;
-        if(!other.conflictsWith(late))return 344;
-        for(auto q:late.sites({},{},true)){
-            if(!near(q,late.defenseForks,24)||late.road.at<uchar>(q))return 345;
-            for(auto g:late.gates)if(dist(g.center,q)<34)return 346;
+        // RC10 started buying here after 4 s, at wave 2 or at low HP.
+        // None of those conditions can manufacture an exit.
+        struct Search:Replay {
+            int turns=0;
+            void view(int,int,int)override{++turns;}
+        } entrances;
+        auto onlyIn=raw(data/"c96a.raw");
+        for(auto job:{one,two}){
+            job.opt.level=1;
+            for(int width:{800,1280,1920}){
+                cv::resize(onlyIn,entrances.frame,{width,width==800?600:width*9/16});
+                Session s(entrances,job,[](int,const string&){},nullptr,{});
+                s.playing=s.shared=s.crowded=true;
+                s.started=now()-7;s.history.hp=30;s.history.wave=3;s.job.opt.turn=true;
+                auto late=s.viewOf(entrances.frame);
+                if(late.exits()||late.usable(job.opt.infinite)||s.ready(late)||
+                   !late.sites({},{},job.opt.infinite,true).empty())return 342;
+                Mat valid;cv::resize(raw(data/"winter.raw"),valid,entrances.frame.size());
+                auto playable=s.viewOf(valid);
+                if(!s.ready(playable)||!playable.sameExitLane(playable))return 2205;
+                auto before=entrances.turns;
+                if(s.newPose(entrances.frame,late)||s.accepted==1||!entrances.clicks.empty()||
+                   entrances.turns==before)return 347;
+            }
         }
-        if(!s.newPose(entrances.frame,late)||!s.plan.provisional||!entrances.clicks.empty())return 347;
+        auto bad=analyze(onlyIn,nullptr,true);
+        if(!bad.entries()||bad.defenseForks.empty())return 341;
+        auto good=analyze(raw(data/"winter.raw"),nullptr,true);
+        if(!good.exits()||!good.sameExitLane(good)||good.sameExitLane(bad))return 343;
+        auto switched=good;switched.gates.front().exit=false;
+        if(!good.conflictsWith(switched)||good.sameExitLane(switched))return 344;
+        auto moved=good;moved.road=Mat(good.road.size(),CV_8U,cv::Scalar(0));
+        moved.road(Rect(0,0,320,4)).setTo(255);
+        if(good.sameExitLane(moved))return 345;
+        fprintf(stderr,"RC12: entry only, low HP and late wave blocked at 3 sizes x 2 modes; changed lane denied\n");
         if(!dispatch::test())return 348;
     }
     {
@@ -1623,6 +2236,31 @@ int testSessions(const std::filesystem::path& data){
         auto options=story.plan.sites({},{},false);
         if(options.empty()||cards(field).size()!=1)return 233;
         Card card=cards(field).front();
+        if(string(file)=="fight456-2.raw"){
+            struct ReturnToField:Replay{
+                int turns=0;
+                void view(int dx,int dy,int wheel)override{
+                    if(dx!=54||dy||wheel)throw Lost("Unexpected sector");
+                    ++turns;
+                }
+            } back;
+            back.frame=field.clone();auto queued=normal;queued.opt.turn=true;
+            Session revisit(back,queued,[](int,const string&){},nullptr,{});
+            revisit.shared=revisit.crowded=revisit.playing=true;
+            revisit.plan=story.plan;revisit.accepted=1;revisit.openingVetoes=2;
+            revisit.pending=card;revisit.finishSelection();
+            if(back.turns||!revisit.pending)return 2332;
+            revisit.tick();
+            if(back.turns||revisit.pending)return 2333;
+            revisit.tick();
+            if(back.turns!=1||revisit.openingVetoes||!back.clicks.empty())return 2334;
+            field::Map layout(field,story.plan,{});
+            StrongOpenings saved;auto spot=StrongOpenings::encode(options.front(),layout.input(options.front()));
+            spot.wave=43;saved.items.push_back(spot);
+            vector<P> list={{1,1},options.front()};
+            if(saved.prefer(layout,list)!=43||list.front()!=options.front())return 2335;
+            fprintf(stderr,"RC13: two vetoes, deferred cancellation then single safe turn, opening tie-break OK\n");
+        }
         Mat shifted=field.clone();
         field(Rect(0,0,770,599)).copyTo(shifted(Rect(30,0,770,599)));
         Mat dome=field.clone();
@@ -1873,9 +2511,12 @@ int testSessions(const std::filesystem::path& data){
                     if(std::filesystem::exists(dir/"teacher-draft-v1.txt"))return 1125;
                     auto copy=route;
                     for(int i=0;i<9;i++)if(!bank.append(name,copy))return 1109;
-                    if(bank.clips.size()!=8)return 1110;
+                    if(bank.clips.size()!=10)return 1110;
+                    while(bank.clips.size()<lobby::Demonstrations::capacity)
+                        if(!bank.append(name,copy))return 1820;
+                    if(bank.append(name,copy)||!bank.load(name)||bank.clips.size()!=24)return 1821;
                     copy[0].mask=32;
-                    if(bank.append(name,copy)||!bank.load(name)||bank.clips.size()!=8)return 1111;
+                    if(bank.append(name,copy)||!bank.load(name)||bank.clips.size()!=24)return 1111;
                 }
             }
             // The left clip and 4.8.2 diagnostics are excluded from model fitting.

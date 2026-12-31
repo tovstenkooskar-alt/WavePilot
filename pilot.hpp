@@ -84,14 +84,16 @@ bool star(const Mat& m,P q);
 struct Gate {P center, contact; bool exit; float quality;};
 struct Plan {
     Mat road,blocked;
-    bool ring=false,provisional=false;
+    bool ring=false;
     vector<P> defenseForks;
-    bool useJunction();
+    bool sameExitLane(const Plan&)const;
+    bool openingSite(P,const Plan&)const;
     bool conflictsWith(const Plan&)const;
     P junction{},hub{};
     double ringScale=1;
     int flank(P q)const;
     vector<Mat> approaches;
+    int bendCoverage(P q)const;
     int defenseTier(P q,const vector<P>& units)const;
     vector<Gate> gates;
     vector<vector<P>> paths;
@@ -135,6 +137,9 @@ struct Job{
     std::function<bool(Window)> closeFault{};
     std::function<bool(Window)> confirmClose{};
     std::function<void()> abortClose{};
+    std::function<string(Window)> connectionTrace{};
+    // Only armed by Recovery after WM_CLOSE on a verified process.
+    std::function<void(Window)> finishClose{};
 };
 struct Stopped{};
 struct Grid{int columns=0,width=0,height=0;};
@@ -149,7 +154,10 @@ inline Grid gridFor(int count,int width,int height,int borderX,int borderY){
     if(scale<50)return {};
     return {cols,scale*16,scale*9};
 }
-void tileWindows(vector<Job>& jobs);
+using Logger=std::function<void(int,const string&)>;
+bool prepareGridWindow(Window w,int slot,const Logger& log,const std::atomic<bool>* stop);
+bool gridSelfTest();
+void tileWindows(vector<Job>& jobs,const Logger& log,const std::atomic<bool>* stop=nullptr);
 struct Lost:std::runtime_error{using runtime_error::runtime_error;};
 struct FocusLost:Lost{using Lost::Lost;};
 struct WindowUnavailable:Lost{using Lost::Lost;};
@@ -190,7 +198,6 @@ struct IO{
     virtual string backend()=0;
 };
 std::unique_ptr<IO> desktop(uintptr_t owner,std::atomic<bool>& stop);
-using Logger=std::function<void(int,const string&)>;
 void run(IO&,const vector<Job>&,std::atomic<bool>&,Logger,const std::filesystem::path&,std::shared_ptr<Inference> model={});
 int testSessions(const std::filesystem::path& data);
 Mat raw(const std::filesystem::path&);

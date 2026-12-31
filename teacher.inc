@@ -6,7 +6,16 @@ struct Demonstrations {
     vector<Lesson> clips;
     // Per-session feedback is shared by the scheduler. Indexes are invalidated on reload.
     struct Evidence {int attempts=0,passed=0;};
-    Evidence transitions[8][9]{};
+    static constexpr int capacity=24;
+    Evidence transitions[capacity][9]{};
+    Evidence crossings[capacity][9]{};
+    // Keep an actual change of location distinct from a short-term landmark.
+    void crossed(int clip,int zone,bool passed){
+        if(clip<0||clip>=capacity||clip>=int(clips.size())||zone<=0||zone>=9)return;
+        auto& e=crossings[clip][zone];
+        if(e.attempts>=16){e.attempts/=2;e.passed/=2;}
+        ++e.attempts;e.passed+=passed;
+    }
     void grade(int clip,int zone,bool passed){
         if(clip<0||clip>=int(clips.size())||zone<0||zone>=9)return;
         auto& e=transitions[clip][zone];
@@ -16,7 +25,9 @@ struct Demonstrations {
     double preference(int clip,int zone)const{
         if(clip<0||clip>=int(clips.size())||zone<0||zone>=9)return 0;
         auto e=transitions[clip][zone];
-        return 2.*(2*e.passed-e.attempts)/(4+e.attempts);
+        auto c=crossings[clip][zone];
+        return (2.*e.passed-e.attempts)/(4+e.attempts)+
+            3.5*(2.*c.passed-c.attempts)/(2+c.attempts);
     }
     static constexpr int limit=1200;
     static bool valid(const Step& s){
@@ -26,11 +37,12 @@ struct Demonstrations {
           (s.mask||s.dx||s.dy||s.wheel);
     }
     bool load(const std::filesystem::path& path){
-        clips.clear();for(auto& row:transitions)for(auto& e:row)e={};
+        clips.clear();for(auto& row:crossings)for(auto& e:row)e={};
+        for(auto& row:transitions)for(auto& e:row)e={};
         if(!std::filesystem::exists(path))return true;
-        if(std::filesystem::file_size(path)>6500000)return false;
+        if(std::filesystem::file_size(path)>20000000)return false;
         std::ifstream in(path);int n;string tag;
-        if(!(in>>tag>>n)||tag!="WPTeacher1"||n<1||n>8)return false;
+        if(!(in>>tag>>n)||tag!="WPTeacher1"||n<1||n>capacity)return false;
         vector<Lesson> result;
         for(int i=0;i<n;++i){
             int count;if(!(in>>count)||count<3||count>limit)return false;
@@ -47,7 +59,7 @@ struct Demonstrations {
     }
     bool append(const std::filesystem::path& path,const Lesson& sample){
         if(sample.size()<3||sample.size()>limit||!std::all_of(sample.begin(),sample.end(),valid)||!load(path))return false;
-        if(clips.size()==8)clips.erase(clips.begin());
+        if(clips.size()>=capacity)return false;
         clips.push_back(sample);
         return write(path);
     }
@@ -87,6 +99,74 @@ struct Demonstrations {
         }
         return total/16.;
     }
+    // Three distinct observations per client. An adjacent lesson can span
+    // several short samples between two visits by the input scheduler.
+    struct Trail {
+        int zone=unknown;
+        string older,prior,current;
+        void observe(int z,const string& v){
+            if(zone!=z||!Tracks::valid(v)){*this={};zone=z;}
+            if(!Tracks::valid(v)||delta(current,v)<2)return;
+            older=prior;prior=current;current=v;
+        }
+    };
+    const Step* sequence(Cursor& c,const Trail& h)const{
+        int z=h.zone;
+        if((z!=snow&&z!=room)||h.prior.empty()||c.pause>now())return nullptr;
+        if(c.zone!=z){int seed=c.seed;c={};c.zone=z;c.seed=seed;}
+        int id=-1,index=-1;double best=1e6,progress=0;
+        for(int k=0;k<int(clips.size());++k){
+            int i=(int(clips.size())-1-k+c.seed)%int(clips.size());
+            if(c.tried&(1<<i))continue;
+            auto& lesson=clips[i];
+            int lo=0,hi=int(lesson.size());
+            while(lo<hi&&lesson[lo].zone!=z)++lo;
+            hi=lo;while(hi<int(lesson.size())&&lesson[hi].zone==z)++hi;
+            for(int j=lo+1;j<hi;++j){
+                const auto& s=lesson[j];
+                if(i==c.clip&&j<=c.index)continue;
+                double f=double(j+1-lo)/(hi-lo),d=delta(h.current,s.before);
+                if(d>29||scenery(h.current,s.before)>20)continue;
+                if((s.dx||s.dy||s.wheel||(s.mask&~11))&&d>15)continue;
+                if(c.progress>0&&f<c.progress-.12&&d>9)continue;
+                double history=1e6;
+                for(int u=std::max(lo,j-5);u<j;++u){
+                    double p=delta(h.prior,lesson[u].before);
+                    if(p>31||scenery(h.prior,lesson[u].before)>22)continue;
+                    double a=0;
+                    if(!h.older.empty()){
+                        a=100;
+                        for(int t=std::max(lo,u-5);t<u;t++)a=std::min(a,delta(h.older,lesson[t].before));
+                        if(a>35)continue;
+                    }
+                    history=std::min(history,.58*p+.32*a+.3*(j-u-1));
+                }
+                if(history>25)continue;
+                double cost=d+history-preference(i,z);
+                if(i==c.clip&&j<=c.index+4)cost-=3;
+                if(cost<best){best=cost;id=i;index=j;progress=f;}
+            }
+        }
+        if(id<0)return nullptr;
+        c.clip=id;c.index=index;c.progress=progress;c.previous=h.current;
+        c.align=false;c.miss=c.drift=c.stuck=0;++c.actions;c.tentative=best>27;
+        return &clips[id][index];
+    }
+    // Short mouse rotations in the recordings depend more on the current
+    // orientation than on the preceding walk. Re-evaluate the view for them.
+    const Step* squareHint(Cursor& c,const Trail& h)const{
+        if(h.zone!=snow||h.prior.empty()||c.pause>now())return nullptr;
+        Cursor fresh;
+        if(c.zone==snow){fresh.zone=snow;fresh.tried=c.tried;}
+        auto turn=predict(fresh,snow,h.current,true);
+        if(turn&&!turn->mask&&delta(h.current,turn->before)<=23){
+            fresh.seed=c.seed;c=fresh;return turn;
+        }
+        Cursor motion=c;
+        auto move=sequence(motion,h);
+        if(!move||!move->mask)return nullptr;
+        c=motion;return move;
+    }
     // An already centered portal provides independent position evidence.
     // Two DIFFERENT demonstrations must agree before borrowing a late step.
     const Step* approachStep(Cursor& c,int z,const string& view,bool centered)const{
@@ -102,7 +182,7 @@ struct Demonstrations {
                 double d=delta(view,s.before),a=scenery(view,s.before);
                 if(d>(centered?38:29)||a>(centered?27:20))continue;
                 agrees=true;
-                double score=a+.25*d-(i==c.clip?.8:0);
+                double score=a+.25*d-(i==c.clip?.8:0)-(d>0?std::min(d*.5,preference(i,z)):0);
                 if(score<best){best=score;id=i;index=j;end=last;}
             }
             support+=agrees;
@@ -130,7 +210,7 @@ struct Demonstrations {
                 if(a.mask!=1||a.dx||a.dy||a.wheel)continue;
                 double d=delta(view,a.before),bg=scenery(view,a.before);
                 if(d>35||bg>21)continue;
-                double score=d+.65*bg;
+                double score=d+.65*bg-(d>0?std::min(d*.5,preference(i,z)):0);
                 if(score<best.score)best={i,j,score,double(j+1-begin)/(end-begin)};
             }
             if(best.j>=0)matches.push_back(best);

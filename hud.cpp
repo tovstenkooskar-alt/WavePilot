@@ -269,9 +269,101 @@ static vector<Card> readDeck(const Mat& f,int threshold=98){
     std::sort(result.begin(),result.end(),[](auto a,auto b){return a.x<b.x;});
     return result;
 }
+// Tightly packed glyphs can merge on small price tags. Require a dollar,
+// readable digits and agreement across two masks before using a new slot.
+static int tightTag(const Mat& pixels){
+    struct Pattern{int value;const char* gray;};
+    static constexpr Pattern samples[]={
+        {10,"3464218bb8428cd9538aca64466532"},{1,"13642225b95524ca7735ba77246644"},
+        {0,"245422678876997899898776455432"},{0,"235531776974a96995887874345531"},
+        {10,"11461248cd657ced8559cea7124621"},{5,"4777638cb8846877ca6975ca256674"},
+        {0,"0257524898b8ad83ad79b798126642"},{0,"136741696ab6cd54ab7aa897136741"},
+        {10,"12552348cb666bed8658cc86235522"},{5,"5776428b98757878a96867a8356653"},
+        {0,"246632687987ab58bb8a7887356532"},{0,"256520887963c85884997863356421"},
+        {10,"3554217bb9528cca637bba74466542"},{1,"03543105985215aa6326aa75246654"},
+        {3,"24665326aa8627bb9858aa97456654"},{0,"2355326788769a7899798776346432"},
+        {10,"23563158bc7359cd8458bc95356653"},{1,"113632236c74236d85347b97234665"},
+        {2,"245654579ab879bcb98abb97566654"},{3,"235664247ba7358cb8568aa8455665"},
+        {0,"23454267788789878b678778345543"},{0,"234552777797aa978b788887234552"},
+        {10,"2454209dda519bc9539deea4556531"},{10,"1345316bde935abc745aded6355651"},
+        {10,"2345307bdd917acb737bded5455651"},
+        {1,"02542106ca5202aa5137dc96256654"},{1,"013631028e83214d83348eb7135665"},
+        {1,"12542116e94412d95737ec87256643"},
+        {2,"24565359abd969abc99deda6566554"},
+        {3,"24665337cda605bb867acdc8555553"},{3,"135664259dc7127ca668bcda555564"},
+        {5,"4666529ccca64567b96778ca555564"},
+        {0,"135521689a86bb56bb7ab986246531"},{0,"135531797a95be26b96ba985146531"},
+        {0,"124641678aa79b947d68ba98235642"},{0,"1136515789a89ba55e58aa89124652"},
+        {0,"1235516888b7bc937e69ba98124651"},{0,"124541479a979b759c79ba97235541"},
+        {0,"1245415789a89c857e49ba99125542"},{0,"1245416888b7ad748e5aaa98035541"}
+    };
+    int result=0,agree=0;
+    for(int t:{68,76,88,96}){
+        auto box=bounds(mask(pixels,[&](B c){return c[1]>t&&c[1]>std::max(c[0],c[2])+45;}));
+        int glyphs=box.width>=34&&box.width<=37?6:box.width>=24&&box.width<=27?4:0;
+        if(!glyphs||box.height<4||box.height>(glyphs==4?7:6)||
+           std::abs(box.x+box.br().x-pixels.cols)>4)continue;
+        Mat row;cv::resize(pixels(box),row,{glyphs*6,5},0,0,cv::INTER_AREA);
+        int amount=0;
+        for(int i=0;i<glyphs;i++){
+            int scores[11];std::fill_n(scores,11,99999);
+            for(auto p:samples){
+                int sum=0;
+                for(int j=0;j<30;++j){
+                    char c=p.gray[j];
+                    int diff=int(row.at<B>(j/6,i*6+j%6)[1]/16)-(c>'9'?c-'a'+10:c-'0');
+                    sum+=diff*diff;
+                }
+                scores[p.value]=std::min(scores[p.value],sum);
+            }
+            int value=int(std::min_element(scores,scores+11)-scores),best=scores[value];
+            scores[value]=99999;
+            if(best>105||*std::min_element(scores,scores+11)<best+25||
+               (i==0)!=(value==10)||(i==1&&!value)){amount=0;break;}
+            if(i)amount=10*amount+value;
+        }
+        if(!amount)continue;
+        if(result&&result!=amount)return -1;
+        result=amount;++agree;
+    }
+    return agree>=2?result:-1;
+}
+static void fillTightTags(const Mat& f,vector<Card>& result){
+    if(f.cols<640||f.rows<360||f.cols>4096||(result.size()>=5&&
+       std::all_of(result.begin(),result.end(),[](Card c){return c.cost>0;})))return;
+    // Search only the bottom strip. Detect the tag border instead of assuming slot positions.
+    int first=cvRound(f.rows*.85);
+    Mat band;cv::resize(f.rowRange(first,f.rows),band,{960,81},0,0,cv::INTER_AREA);
+    for(int y=16;y+13<band.rows;++y){
+        for(int x=116;x<800;){
+            if(!green(band.at<B>(y,x))){++x;continue;}
+            int start=x;
+            while(x<850&&green(band.at<B>(y,x)))++x;
+            if(x-start<44||x-start>49)continue;
+            int mid=(start+x)/2,slot=cvRound(mid/3.);
+            auto old=std::find_if(result.begin(),result.end(),[&](Card c){return std::abs(c.x-slot)<8;});
+            if(old!=result.end()&&(old->cost>0||std::abs(old->x-slot)>2))continue;
+            auto edge=[&](int side){
+                for(int dx=-1;dx<=1;dx++)if(green(band.at<B>(y+6,side+dx)))return true;
+                return false;
+            };
+            if(!edge(start+1)||!edge(x-2))continue;
+            int price=-1;
+            for(int offset:{3,2,4}){
+                price=tightTag(band(Rect(mid-20,y+offset,40,7)));
+                if(price>0)break;
+            }
+            if(price<=0)continue;
+            if(old!=result.end())old->cost=price;
+            else if(result.size()<5)result.push_back({slot,price,cvRound((first+(y-21)*(f.rows-first)/81.)*180/f.rows)});
+        }
+    }
+    std::sort(result.begin(),result.end(),[](Card a,Card b){return a.x<b.x;});
+}
 vector<Card> cards(const Mat& f){
     if(f.empty())return {};
     auto result=readDeck(f);
+    fillTightTags(f,result);
     if(f.cols<600||f.rows<330||f.cols>4096)return result;
     bool missing=result.empty()||std::any_of(result.begin(),result.end(),[](Card c){return c.cost<=0;});
     if(!missing)return result;
@@ -563,6 +655,53 @@ static bool compactMax(const Mat& ink){
     return score>=10&&lit(0,4,4)&&!lit(0,4,7)&&lit(1,4,0)&&!lit(1,4,7)&&
         lit(2,4,4)&&!lit(2,4,0)&&!lit(2,4,8);
 }
+// Compact panels use a different font. Compare the green intensity before
+// binarisation loses the middle strokes. Each glyph is a 7x7, 4-bit prototype.
+static int compactDigits(const Mat& row,const vector<Rect>& parts){
+    struct Glyph{int n;const char* pixels;};
+    static constexpr Glyph fonts[]={
+        {0,"1379951367776458634877a612997a623996a988a8258a963"},
+        {0,"248a73146777637842586993159799315978a88996369a852"},
+        {1,"9bba7417acc85237bc85216ac85227ac8527acdb969bbcb98"},
+        {3,"89aa9756789987247888714799751245567577777789aa974"},
+        {5,"7baaa989cb98869ba87527aa98633455566467777669aa963"},
+        {7,"69aaaa65678aa712368740137631148631016c510015a4100"},
+        {0,"03aed5025677637c502aa7c502aa7c502aa6b978b915bed72"},
+        {0,"15bfb51ac868d8aa404c8aa404c86754585149c9410145410"},
+        {0,"28cfd61fb767cdf9302adf9302ad975447816acb510245420"},
+        {0,"15ceb203677752ba204b8ba204b8ba204b89b879b727deb41"},
+        {0,"04afd6124788539b5029b9b5029b9b5029b8c967ba36bed83"},
+        {1,"7eff60037df60000ae60000ae60000ae60037dfa637efffc7"},
+        {1,"7ceec7036acc70006ab70005ab70006ab70259cda66beffee"},
+        {2,"5bffe7124555530136687248ba515a955436ceccc92455554"},
+        {3,"7deed6236777a70146786028cb40013447636777867deed61"},
+        {3,"cfffb316777896025569715dda2002555754666796beeeb41"},
+        {5,"bfeeed7bc87763bc865109ccc92034445855777785aeeeb31"},
+        {5,"9fffffc9d977769d754207dddb51355557636666888eeeb72"},
+        {7,"aeeefe857779c800047850119920049631015d510015d5100"}
+    };
+    if(parts.size()<3||parts.size()>5)return -1;
+    int amount=0;
+    for(auto g:parts){
+        if(g.height<5||g.height>9||g.width<5||g.width>11)return -1;
+        Mat sample;cv::resize(row(g),sample,{7,7},0,0,cv::INTER_AREA);
+        int score[10];std::fill_n(score,10,99999);
+        for(auto pattern:fonts){
+            int sum=0;
+            for(int j=0;j<49;j++){
+                char ch=pattern.pixels[j];
+                int diff=(ch<='9'?ch-'0':ch-'a'+10)-int(sample.at<B>(j/7,j%7)[1]/16);
+                sum+=diff*diff;
+            }
+            score[pattern.n]=std::min(score[pattern.n],sum);
+        }
+        int digit=int(std::min_element(score,score+10)-score),best=score[digit];
+        score[digit]=99999;
+        if(best>230||*std::min_element(score,score+10)<best+100||(!amount&&!digit))return -1;
+        amount=amount*10+digit;
+    }
+    return amount;
+}
 static Panel docked(const Mat& f){
     auto m=scaled(f,960,540);
     for(int left:{0,706,714})for(int y=330;y<=390;y++){
@@ -605,6 +744,31 @@ static Panel docked(const Mat& f){
         auto ink=mask(m(Rect(left+25,y+18,54,36)),[](B c){return c[1]>72&&c[1]>std::max(c[0],c[2])+39;});
         p.maximum=maxLabel(m(Rect(left+25,y+18,54,36)))||compactMax(ink);
         if(p.maximum)return p;
+        // Sample only the price strip with linear interpolation. Nearest-neighbour
+        // downscaling can drop a stroke (e.g. the right edge of a 3).
+        if(f.cols!=960||f.rows!=540){
+            Mat strip(36,54,CV_8UC4),mx(36,54,CV_32F),my(36,54,CV_32F);
+            for(int j=0;j<36;++j)for(int i=0;i<54;++i){
+                mx.at<float>(j,i)=(left+25+i+.5f)*f.cols/960-.5f;
+                my.at<float>(j,i)=(y+18+j+.5f)*f.rows/540-.5f;
+            }
+            cv::remap(f,strip,mx,my,cv::INTER_LINEAR);
+            int quote=0,agree=0;
+            for(int t:{68,76,84,92,100,108,116,124}){
+                Mat binary=mask(strip,[t](B c){return c[1]>t&&c[1]>std::max(c[0],c[2])+39;});
+                Mat transposed;cv::transpose(binary,transposed);
+                auto bands=runs(transposed,1);
+                if(bands.size()!=2||bands[1].x<15||bands[0].width<5||bands[0].height>17||
+                   std::abs(bands[0].y+bands[0].height/2-27)>5)continue;
+                auto row=strip.rowRange(bands[1].x,bands[1].br().x);
+                auto parts=runs(binary.rowRange(bands[1].x,bands[1].br().x));
+                int number=compactDigits(row,parts);
+                if(number<=0)continue;
+                if(quote&&number!=quote)return p;
+                quote=number;++agree;
+            }
+            if(agree>=2){p.offer=true;p.price=quote;return p;}
+        }
         Mat trans;cv::transpose(ink,trans);
         auto rows=runs(trans,1);
         if(rows.size()!=2)return p;
@@ -615,6 +779,12 @@ static Panel docked(const Mat& f){
         if(gs.size()<2||gs.size()>6)return p;
         for(auto g:gs)if(g.height<line2.width*.65)return p;
         p.offer=true;
+        auto greenRow=m(Rect(left+25,y+18+line2.x,54,line2.width));
+        int compact=compactDigits(greenRow,gs);
+        if(compact>0){
+            auto confirm=runs(mask(greenRow,[](B c){return c[1]>80&&c[1]>std::max(c[0],c[2])+39;}));
+            if(compact==compactDigits(greenRow,confirm)){p.price=compact;return p;}
+        }
         gs.insert(gs.begin(),Rect{});
         int best=-1,votes=0;
         for(int t:{72,90,110,128}){
@@ -633,6 +803,24 @@ static Panel docked(const Mat& f){
             votes++;
         }
         p.price=votes>=2?best:-1;
+        // Thin strokes on small panels can disappear at 110 and above.
+        // Count only complete readings with the original number of glyphs.
+        if(p.price<0){
+            int weak=-1,agree=0;
+            for(int t:{63,69,76,82,88,96,102,110,118,128}){
+                auto digits=mask(m(Rect(left+25,y+18+line2.x,54,line2.width)),[t](B c){
+                    return c[1]>t&&c[1]>std::max(c[0],c[2])+39;
+                });
+                auto parts=runs(digits);
+                if(parts.size()+1!=gs.size())continue;
+                parts.insert(parts.begin(),Rect{});
+                int value=upgradePrice(digits,parts,true);
+                if(value<=0||std::to_string(value).size()+1!=gs.size())continue;
+                if(agree&&value!=weak){agree=0;break;}
+                weak=value;++agree;
+            }
+            if(agree>=4)p.price=weak;
+        }
 
         return p;
     }
@@ -911,7 +1099,7 @@ EndScreen outcome(const Mat& f){
             int w=bar.width,x=bar.x-cvRound(1.3*w),h=cvRound(.288*w);
             if(w<f.cols*.047||w>.28*f.cols||x<0||y+h>=roi.rows||std::abs(bar.x+x+w-roi.cols)>.18*w)continue;
             auto edge=[&](const Mat& m,int l,int t){
-                for(int j=std::max(0,t-w/23-1);j<=std::min(m.rows-1,t+w/23+1);j++)
+                for(int j=std::max(0,t-w/15-1);j<=std::min(m.rows-1,t+w/15+1);j++)
                     if(cv::countNonZero(m.row(j).colRange(l,l+w))>.77*w)return true;
                 return false;
             };
@@ -945,7 +1133,12 @@ EndScreen outcome(const Mat& f){
                 auto word=bounds(yes(Rect(x+w/5,y+h/5,3*w/5,3*h/5)));
                 if(caption&&(word.width<.08*w||word.width>.57*w||std::abs(word.x+word.br().x-w*.6)>.12*w))continue;
                 // Exclude the frame itself. There must be a label on the red button too.
-                if(cv::countNonZero(no(Rect(bar.x+w/6,y+h/5,2*w/3,3*h/5)))<w*.18)continue;
+                auto redWord=mask(roi(Rect(bar.x+w/6,y+h/5,2*w/3,3*h/5)),[](B c){
+                    return c[2]>=42&&c[2]>1.45*c[1]&&c[2]>.85*c[0];
+                });
+                auto redBox=bounds(redWord);
+                if(cv::countNonZero(redWord)<w*.18||redBox.width<.08*w||
+                   std::abs(redBox.x+redBox.br().x-redWord.cols)>.26*w)continue;
                 int neutral=0;
                 for(int sign:{-1,1})for(int k=0;k<8;k++){
                     B c=f.at<B>(cy-cvRound((.86+k*.175)*w),mid+sign*w);

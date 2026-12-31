@@ -89,6 +89,9 @@ vector<Gate> findGates(const Mat& lamps,const Mat& dark,const Mat& door,const Ma
         P lane=contact(hole,road,pair?46:large?40:33);
         if(!pair&&exit&&dist(lane,hole)<5&&rim<43)continue;
         if(!lane.x||dist(p,lane)>(pair?53:40)||(!pair&&count(road,lane,13)<75))continue;
+        // Red decorations can form one weak "lamp" above the blue
+        // entrance. Look at the actual road contact as well as the shadow.
+        if(exit&&!pair&&best<43&&count(blue,lane,17)>=8)continue;
         if(!pair&&best<43&&rim<32)continue;
         float reliability=float(best+std::min(40,rim)+(pair?50:0)-dist(hole,lane)*.4);
         Gate g{hole,lane,exit,reliability};
@@ -369,26 +372,35 @@ bool Plan::conflictsWith(const Plan& other)const{
             (dist(out.center,in.center)<16||(dist(out.center,in.center)<25&&dist(out.contact,in.contact)<11)))return true;
     return false;
 }
-bool Plan::useJunction(){
-    if(roof||exits()||!entries()||paths.empty()||road.empty()||cv::countNonZero(road)<600||defenseForks.empty())return false;
-    provisional=true;
-    return true;
-}
+// A junction is useful for scouting but cannot authorize a placement.
 bool Plan::usable(bool)const{
-    if(roof||cv::countNonZero(road)<290||paths.empty())return false;
-    return exits()>0||(provisional&&!defenseForks.empty()&&entries()>0);
+    return !roof&&exits()>0&&!road.empty()&&!paths.empty()&&cv::countNonZero(road)>=290;
+}
+bool Plan::sameExitLane(const Plan& other)const{
+    if(!matches(other,false)||road.size()!=other.road.size())return false;
+    Mat shared;cv::bitwise_and(road,other.road,shared);
+    return cv::countNonZero(shared)*100>=60*std::max(cv::countNonZero(road),cv::countNonZero(other.road));
+}
+// On a multi-exit map agreement about the far exit cannot validate
+// a point near a different gate that disappeared between observations.
+static bool guards(P q,const Gate& g,const vector<Gate>& gates){
+    if(!g.exit||dist(q,g.center)>76||dist(q,g.contact)>62||
+       (g.contact-g.center).dot(q-g.center)<0)return false;
+    return std::none_of(gates.begin(),gates.end(),[&](const Gate& other){
+        return dist(q,other.center)<(other.exit?26:32)||
+               (!other.exit&&dist(q,other.contact)+5<dist(q,g.contact));
+    });
+}
+bool Plan::openingSite(P q,const Plan& other)const{
+    for(const auto& g:gates)if(guards(q,g,gates))
+        for(const auto& h:other.gates)
+            if(h.exit&&dist(g.center,h.center)<7&&dist(g.contact,h.contact)<12&&guards(q,h,other.gates))return true;
+    return false;
 }
 bool Plan::matches(const Plan& other,bool infinite)const{
     if(!usable(infinite)||!other.usable(infinite))return false;
     if(conflictsWith(other)||other.conflictsWith(*this))return false;
-    if(provisional||other.provisional){
-        if(!provisional||!other.provisional)return false;
-        Mat overlap;cv::bitwise_and(road,other.road,overlap);
-        if(cv::countNonZero(overlap)<.72*std::max(cv::countNonZero(road),cv::countNonZero(other.road)))return false;
-        if(std::none_of(defenseForks.begin(),defenseForks.end(),[&](P p){return near(p,other.defenseForks,9);}))return false;
-    }
-    if(exits()&&!other.exits())return false;
-    for(auto& a:gates)if(a.exit||!exits()){
+    for(auto& a:gates)if(a.exit){
         for(auto& b:other.gates)if(a.exit==b.exit&&dist(a.center,b.center)<7&&dist(a.contact,b.contact)<12)return true;
     }
     return false;
@@ -399,6 +411,33 @@ string Plan::signature()const{
     for(auto g:gates)if(g.exit)s<<g.center.x/12<<'_'<<g.center.y/12<<'_';
     for(int y=42;y<139;y+=24)for(int x=16;x<310;x+=32)s<<(count(road,{x,y},10)>56);
     return s.str();
+}
+// On the inner side of a bend, two arms of the road are visible
+// from the site and the chord between them crosses walkable ground.
+int Plan::bendCoverage(P q)const{
+    if(road.empty()||road.size()!=cv::Size(W,H))return 0;
+    static const std::array<P,16> rays=[]{
+        std::array<P,16> r{};
+        for(int i=0;i<16;++i)r[i]={cvRound(21*cos(CV_PI*i/8)),cvRound(21*sin(CV_PI*i/8))};
+        return r;
+    }();
+    auto hit=[&](P p){
+        if(p.x<2||p.x>=W-2||p.y<2||p.y>=H-2)return false;
+        int n=0;
+        for(int y=-2;y<=2;y+=2)for(int x=-2;x<=2;x+=2)n+=road.at<uchar>(p+P{x,y})!=0;
+        return n>=6;
+    };
+    unsigned bits=0;
+    for(int i=0;i<16;++i)if(hit(q+rays[i]))bits|=1u<<i;
+    int best=0;
+    for(int i=0;i<16;i++)if(bits&(1u<<i))for(int step:{4,5,6}){
+        int j=(i+step)%16;
+        if(!(bits&(1u<<j)))continue;
+        if(hit(q+(rays[i]+rays[j])*.5))continue;
+        int spread=int(bool(bits&(1u<<((i+15)%16))))+int(bool(bits&(1u<<((j+1)%16))));
+        best=std::max(best,1+spread);
+    }
+    return best;
 }
 int Plan::defenseTier(P q,const vector<P>& units)const{
     int best=0;
@@ -425,21 +464,22 @@ vector<P> Plan::sites(const vector<P>& units,const vector<P>& failed,bool infini
     for(auto& path:paths)for(P p:path)support.at<uchar>(p)=255;
     cv::dilate(support,support,cv::getStructuringElement(cv::MORPH_RECT,{5,5}));
     vector<std::pair<double,P>> options;
-    bool exitsOnly=exits()>0;
     for(int y=44;y<136;y+=3)for(int x=18;x<303;x+=3){
         P q(x,y);
         if(ring&&dist(q,hub)<17*ringScale)continue;
-        if(provisional&&!near(q,defenseForks,24))continue;
         if(blocked.at<uchar>(q)||near(q,units,8)||near(q,failed,7)||count(blocked,q,3)>9)continue;
         if(count(support,q,18)<27||count(road,q,18)<38)continue;
         double merit=-1e4;
         bool forbidden=false;
         for(auto& g:gates){
             double d=dist(q,g.center);
-            if(d<(g.exit?26:(provisional?34:22))){forbidden=true;break;}
-            if(provisional){merit=0;continue;}
-            if(exitsOnly&&!g.exit)continue;
-            if(d>(expand?112:76)||dist(q,g.contact)>(expand?98:62))continue;
+            if(d<(g.exit?26:32)){forbidden=true;break;}
+            if(!g.exit)continue;
+            // Widening after misses must never move the opening defence to
+            // the opposite end of the lane, even if the learned rank is high.
+            if(units.empty()){
+                if(!guards(q,g,gates))continue;
+            }else if(d>(expand?112:76)||dist(q,g.contact)>(expand?98:62))continue;
             P axis=g.contact-g.center;
             if(axis.dot(q-g.center)<0)continue;
             if(g.exit&&infinite&&!ring&&axis.dot(axis)>36&&
@@ -466,6 +506,10 @@ vector<P> Plan::sites(const vector<P>& units,const vector<P>& failed,bool infini
             merit+=tier*500+std::min(190,covered)*.44;
         }
         if(!ring&&near(q,defenseForks,22))merit+=infinite?115:42;
+        if(infinite){
+            merit+=bendCoverage(q)*24;
+            if(!units.empty()&&near(q,units,24)&&!near(q,units,11))merit+=24;
+        }
         options.emplace_back(merit,q);
     }
     std::sort(options.begin(),options.end(),[](auto a,auto b){return a.first>b.first;});

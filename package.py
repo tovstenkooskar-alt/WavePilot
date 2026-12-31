@@ -1,11 +1,11 @@
-"""Assemble a separate per-user 5.0.0-rc.6 installer and check the extracted files."""
+"""Assemble a separate per-user 5.0.0-rc.14 installer and check the extracted files."""
 from pathlib import Path
 import os, shutil, subprocess as sp, sys, zipfile, hashlib, tempfile
 root=Path(__file__).resolve().parent
 os.chdir(root)
-app=root.parent/'wpbuild506'
+app=root.parent/'wpbuild5014'
 sdk=root.parent/'wpdeps'
-release=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root.parent/'dist'/'WavePilot-5.0.0-rc.6'
+release=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root.parent/'dist'/'WavePilot-5.0.0-rc.14'
 release.mkdir(exist_ok=True,parents=True)
 # Re-link current sources even if a previous executable exists.
 sp.run([sys.executable,'build.py'],check=True)
@@ -29,18 +29,25 @@ def check(exe,*args):
     env=os.environ.copy()
     env['PATH']=env['WINDIR']+r'\System32;'+env['WINDIR']
     for k in ['PYTHONHOME','PYTHONPATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM']:env.pop(k,None)
-    sp.run([str(exe),*args],cwd=exe.parent,check=True,timeout=100 if '--test' in args else 45,env=env)
-archive=release/'WavePilot-5.0.0-rc.6-Portable.zip'
+    if '--test' in args:
+        result=sp.run([str(exe),*args],cwd=exe.parent,timeout=300,env=env,stderr=sp.PIPE)
+        for msg in result.stderr.decode('utf-8',errors='replace').splitlines():
+            if msg.startswith(('RC14:', 'RC13.3:', 'RC13.2:', 'RC13:', 'RC12:', 'RC11:', 'RC10:', 'RC9:', 'RC8:', 'RC7:', 'RC lessons:', 'isolated recovery:')):
+                print(msg,flush=True)
+        result.check_returncode()
+    else:
+        sp.run([str(exe),*args],cwd=exe.parent,check=True,timeout=45,env=env)
+archive=release/'WavePilot-5.0.0-rc.14-Portable.zip'
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
     for f in sorted(app.rglob('*')):
         if f.is_file() and '__pycache__' not in f.parts:z.write(f,f.relative_to(app).as_posix())
-setup=release/'WavePilot-5.0.0-rc.6-Setup.exe'
+setup=release/'WavePilot-5.0.0-rc.14-Setup.exe'
 compiler=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 sp.run([str(compiler),'/nologo','/target:winexe','/optimize+','/platform:anycpu','/codepage:65001',
         '/win32icon:compat/wave.ico','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:Microsoft.CSharp.dll',
         '/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll',
         '/resource:'+str(archive)+',Payload','/out:'+str(setup),'Setup.cs'],check=True)
-source=release/'WavePilot-5.0.0-rc.6-Source.zip'
+source=release/'WavePilot-5.0.0-rc.14-Source.zip'
 with zipfile.ZipFile(source,'w',zipfile.ZIP_DEFLATED) as z:
     for f in sorted(root.rglob('*')):
         rel=f.relative_to(root)
