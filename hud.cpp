@@ -555,7 +555,34 @@ int healthPercent(const Mat& f){
     if(frame<87||end<2||dark+4*end<360)return shiftedBar(m);
     return std::min(100,cvRound(end*100./118));
 }
+// The cursor can cover the centre of A. Keep both outer letters mandatory
+// and allow missing ink only where a light pointer overlaps the middle.
+static bool greenMax(const Mat& region){
+    auto letters=mask(region,green);
+    auto parts=runs(letters);
+    if(parts.size()!=3)return false;
+    auto m=parts.front(),a=parts[1],x=parts.back();
+    if(m.width<5||m.height<5||x.width<5||x.height<5||
+       std::abs(m.y-x.y)>2||std::abs(m.height-x.height)>2||
+       std::abs(m.width-x.width)>2||a.width<m.width*.55||a.width>m.width*1.35||
+       std::abs(a.y-m.y)>2||a.height<m.height*.75||a.height>m.height*1.25||
+       x.br().x-m.x<region.cols*.60||m.height>region.rows*.72)return false;
+    constexpr int font[3][5]={{17,27,21,17,17},{14,17,31,17,17},{17,10,4,10,17}};
+    for(int k=0;k<3;++k){
+        auto r=parts[k];int errors=0,hidden=0,lit=0;
+        for(int j=0;j<5;++j)for(int i=0;i<5;++i){
+            P p{r.x+(2*i+1)*r.width/10,r.y+(2*j+1)*r.height/10};
+            if(k==1&&white(region.at<B>(p))){++hidden;continue;}
+            bool on=letters.at<uchar>(p)!=0;
+            lit+=on;
+            errors+=on!=bool(font[k][j]&(16>>i));
+        }
+        if(errors>(k==1?5:3)||hidden>13||lit<(k==1?5:7))return false;
+    }
+    return true;
+}
 static bool maxLabel(const Mat& region){
+    if(greenMax(region))return true;
     auto letters=mask(region,[](B c){return green(c)||white(c)||(c[2]>175&&c[1]>140&&c[0]<80);});
     auto gs=runs(letters);
     if(gs.size()<3||gs.size()>6)return false;
@@ -609,6 +636,7 @@ static Panel readPanel(const Mat& f){
         if(value>0)p.level=value;
     }
     p.maximum=maxLabel(f(viewport(f,244./320,121./180,18./320,12./180)));
+    if(p.maximum)return p;
     if(!bar(244,119,18,1)||!bar(244,135,18,1))return p;
     auto region=f(viewport(f,244./320,121./180,18./320,12./180));
     // The price is smaller and dimmer than the button border. Recover antialiased strokes.
@@ -628,7 +656,7 @@ static Panel readPanel(const Mat& f){
         if(h<5||gs[0].height<(pass?1.:1.09)*h||gs[0].height>2*h||gs[1].x-gs[0].br().x+1<h*.38)continue;
         if(h>ink.rows*.67)continue;
         if(std::any_of(gs.begin()+1,gs.end(),[&](Rect r){return r.height<h*.72;}))continue;
-        if(pass&&(p.maximum||gs[1].x-gs[0].br().x<h*.65))continue;
+        if(pass&&gs[1].x-gs[0].br().x<h*.65)continue;
         p.maximum=false;p.offer=true;p.price=upgradePrice(ink,gs);
         if(p.price>0)break;
     }

@@ -447,7 +447,7 @@ struct App:QWidget{
         shortcutDown=chord;f7Down=f7;
     }
     App(bool verify):verify(verify){
-        setWindowTitle("WavePilot 5.0 RC 14");
+        setWindowTitle("WavePilot 5.0 RC 15");
         setWindowIcon(QIcon(local("compat/wave.ico")));
         setMinimumSize(866,575);resize(975,655);
         setStyleSheet(R"(
@@ -473,7 +473,7 @@ struct App:QWidget{
         auto layout=new QVBoxLayout(this);layout->setContentsMargins(23,18,23,20);layout->setSpacing(13);
         auto row=[&](){auto r=new QHBoxLayout;layout->addLayout(r);r->setSpacing(12);return r;};
         auto label=[](QString text,const char* key="muted"){auto l=new QLabel(text);l->setObjectName(key);return l;};
-        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 14","version"));
+        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 15","version"));
         top->addStretch();
         auto small=new QPushButton("Мини-HUD   Ctrl+Alt+W");
         recoveryBox->setToolTip("Перезапуск при отключении или закрытии через Roblox Account Manager. Привязка логинов при F7.");
@@ -487,7 +487,7 @@ struct App:QWidget{
         hud.setStyleSheet("QWidget{background:#101a29;color:#e3edf7;font:10pt 'Segoe UI';}QLabel#flag{color:#6ce4bd;font-weight:600;}");
         auto wrap=new QVBoxLayout(&hud);wrap->setContentsMargins(14,8,14,9);wrap->setSpacing(3);
         auto line=new QHBoxLayout;
-        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 14"));line->addStretch();
+        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 15"));line->addStretch();
         hudState->setObjectName("flag");line->addWidget(hudState);wrap->addLayout(line);
         hudText->setWordWrap(true);wrap->addWidget(hudText,1);
         auto keys=new QLabel("F7  пуск      End  стоп      Ctrl+Alt+W  окно");
@@ -764,7 +764,7 @@ struct App:QWidget{
         bool logging=verify||logs.start(home());
         controls(true);stop=false;
         if(!logging)message("Не удалось создать журнал запуска · проверьте доступ к папке данных");
-        message(QString("WavePilot 5.0 RC 14 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
+        message(QString("WavePilot 5.0 RC 15 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
         message("Папка данных · "+QDir::toNativeSeparators(home()));
         for(const auto& j:jobs){
             const auto& o=j.opt;
@@ -850,7 +850,7 @@ int main(int argc,char** argv){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     cv::setNumThreads(1);
     QApplication app(argc,argv);
-    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 14");
+    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 15");
     auto args=app.arguments();
     if(args.contains("--ram-check"))return ram::checkIdentities();
     bool verify=args.contains("--verify")||args.contains("--test");
@@ -860,14 +860,14 @@ int main(int argc,char** argv){
             QString reason=instance.error==ERROR_ALREADY_EXISTS?
                 QString("WavePilot уже запущен. Переключитесь в его окно через Alt+Tab."):
                 QString("Не удалось проверить запуск WavePilot. Код Windows %1.").arg(instance.error);
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 14",reason);
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 15",reason);
             return 0;
         }
         PreviousApp other;
         EnumWindows(findPreviousApp,reinterpret_cast<LPARAM>(&other));
         if(other.pid){
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 14",
-                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 14.").arg(other.title).arg(other.pid));
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 15",
+                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 15.").arg(other.title).arg(other.pid));
             return 0;
         }
     }else if(!gridSelfTest()||!verifyInstance()||!RunLogs::check()||!ram::test())return 99;

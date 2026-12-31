@@ -778,6 +778,82 @@ int testSessions(const std::filesystem::path& data){
         string backend()override{return "replay";}
     } replay;
     {
+        Replay ui;
+        Session s(ui,one,[](int,const string&){},nullptr,{});
+        s.units={Unit({100,91},114),Unit({125,91},114),Unit({143,91},160)};
+        s.units[1].maximum=true;
+        s.units[0].lastVisit=1;
+        s.failedVisit(0);
+        if(s.sweepLeft||s.upgradeTarget(50000)!=2)return 1501;
+        s.failedVisit(0);
+        if(s.sweepLeft!=10||s.sweepUpgrade)return 1502;
+        vector<Card> choices{{114,500},{137,3000},{160,6000},{183,7000},{206,13000}};
+        s.slots[114].made=1;s.slots[137].update({1,1});
+        s.slots[183].next=now()+30;
+        if(s.sweepCard(choices,12000,now())!=2||s.sweepCard(choices,499,now())!=-1)return 1503;
+        // A failed attempt on the unused card must not starve the four
+        // previously placed cards when they become available again.
+        s.slots.clear();
+        for(int i:{0,1,3,4}){
+            s.slots[choices[i].x].made=1;
+            s.units.emplace_back(P(choices[i].x,82),choices[i].x);
+        }
+        for(int i=0;i<5;i++){
+            int pick=s.sweepCard(choices,20000,now());
+            if(pick<0||s.sweepAttempts.count(choices[pick].x)||(!i&&pick!=2))return 1515;
+            s.sweepStep(false,choices[pick].x);
+            if(!s.sweepUpgrade)return 1504;
+            int target=s.upgradeTarget(20000);
+            if(target!=i+2)return 1516;
+            s.units[target].lastVisit=++s.visit;
+            s.sweepStep(true,target);
+        }
+        if(s.sweepAttempts.size()!=5)return 1517;
+        s.units.erase(s.units.begin()+3,s.units.end());
+        if(s.sweepLeft||s.sweepUpgrade)return 1505;
+        for(int i=0;i<8;i++)s.failedVisit(0);
+        s.units[0].next=0;s.units[2].lastVisit=20;
+        if(s.units[0].failedVisits!=10||s.upgradeTarget(50000)!=2)return 1506;
+        s.units[2].maximum=true;
+        if(s.upgradeTarget(50000)!=-1)return 1507;
+        Session other(ui,two,[](int,const string&){},nullptr,{});
+        other.units.emplace_back(P{100,91},114);
+        if(other.sweepLeft||other.upgradeTarget(50000)!=0)return 1508;
+        s.reset();
+        if(s.sweepLeft||!s.units.empty()||s.lastCardX||!s.sweepAttempts.empty())return 1509;
+        fprintf(stderr,"RC15: 10 failed visits, 5 cards and 5 units, limits, funds, isolated windows and new match OK\n");
+    }
+    if(auto crop=qEnvironmentVariable("WP_RC15_MAX");!crop.isEmpty()){
+        QImage img=QImage(crop).convertToFormat(QImage::Format_ARGB32);
+        if(img.width()<194||img.height()<663)return 1510;
+        Mat label=Mat(img.height(),img.width(),CV_8UC4,img.bits())(Rect(78,587,116,76));
+        Mat source=raw(data/"panel40.raw");
+        if(source.empty())return 1511;
+        for(int w:{800,960,1280,1366,1920,2560}){
+            Mat frame;cv::resize(source,frame,{w,cvRound(w*9./16)});
+            auto rect=viewport(frame,244./320,121./180,18./320,12./180);
+            cv::resize(label,frame(rect),rect.size(),0,0,cv::INTER_AREA);
+            auto info=panel(frame);
+            if(!info.open||!info.maximum||info.offer||info.price>0)return 1512;
+        }
+        Replay ui;
+        ui.frame=source.clone();
+        Rect area(1952,968,144,96);
+        Mat clean=source.clone();
+        cv::resize(label,clean(area),area.size(),0,0,cv::INTER_AREA);
+        ui.frame(area).setTo(cv::Scalar::all(0));
+        ui.onAim=[&](P q){if(q==P(160,33))ui.frame=clean;};
+        ui.action=[&](P q){if(q==P(308,53))ui.frame=raw(data/"fullring.raw");};
+        Session s(ui,one,[](int,const string&){},nullptr,{});
+        s.units={Unit({101,93},114),Unit({150,92},114)};
+        s.upgrade(0,ui.frame);
+        if(!s.units[0].maximum||s.units[1].maximum||s.upgrades||s.upgradeTarget(50000)!=1||
+           ui.clicks!=vector<P>{P(308,53)})return 1513;
+        ui.clicks.clear();ui.frame=source;s.upgrade(0,ui.frame);
+        if(ui.clicks!=vector<P>{P(308,53)}||s.upgrades)return 1514;
+        fprintf(stderr,"RC15: pointer over MAX, six scales, off-hover reread, close only, peer still eligible OK\n");
+    }
+    {
         lobby::WinterView bad;bad.clear=bad.stable=bad.blue=true;
         lobby::WinterRoute walk;
         string same(280,'C');
@@ -2700,12 +2776,13 @@ int testSessions(const std::filesystem::path& data){
         else throw Lost("Лишний клик по панели");
     };
     if(panel(replay.frame).price!=1800)return 32;
+    match.units[0].failedVisits=9;
     match.tick();
     if(replay.clicks.size()<4||replay.clicks[3]!=P(253,127))return 35;
-    if(match.upgrades!=1)return 33;
+    if(match.upgrades!=1||match.units[0].failedVisits)return 33;
     replay.frame=raw(data/"panel40.raw");match.panelIndex=0;match.units[0].next=0;replay.action={};
     match.tick();
-    if(match.upgrades!=1||match.units[0].miss!=1)return 34;
+    if(match.upgrades!=1||match.units[0].miss!=1||match.units[0].failedVisits!=1)return 34;
     replay.frame=raw(data/"placed720.raw");
     match.pending=Card{206,1000};
     match.settle();match.settle();match.settle();
@@ -2744,7 +2821,7 @@ int testSessions(const std::filesystem::path& data){
             if(++closes==2)ui.frame=raw(data/"fullring.raw");
         };
         test.tick();
-        if(closes!=2||test.panelIndex!=-1||messages.empty()||messages[0].find("$1179")==string::npos||messages[0].find("$1800")==string::npos)return 70;
+        if(test.units[0].failedVisits||closes!=2||test.panelIndex!=-1||messages.empty()||messages[0].find("$1179")==string::npos||messages[0].find("$1800")==string::npos)return 70;
         ui.onAim={};ui.action={};ui.clicks.clear();messages.clear();
         test.panelIndex=0;test.units[0].next=0;
         ui.frame=poor.clone();ui.frame(amount).setTo(cv::Scalar::all(0));

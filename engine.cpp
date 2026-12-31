@@ -472,6 +472,8 @@ struct Unit{
     double next=0,priceUntil=0;
     bool maximum=false,verifiedPanel=false;
     int offset=0,lastVisit=0,noOffer=0;
+    int failedVisits=0;
+    bool retired()const{return maximum||failedVisits>=10;}
     // A failed blind purchase is not a quote. Retry on income or timeout.
     int failedCash=-1,blindMiss=0;
     double retryAt=0;
@@ -595,6 +597,46 @@ struct Session{
     int lostUnits=0;
     vector<Unit> offscreen;
     bool preferUpgrade=false;
+    // One bounded rotation per window. Count visits, never captured frames.
+    int sweepLeft=0,lastCardX=0;
+    bool sweepUpgrade=false;
+    std::map<int,int> sweepAttempts;
+    void failedVisit(int idx){
+        auto& u=units[idx];
+        if(u.retired())return;
+        ++u.failedVisits;
+        u.next=std::max(u.next,now()+std::min(15.,1.5*u.failedVisits));
+        if(u.failedVisits>=2&&!sweepLeft){
+            sweepLeft=10;sweepUpgrade=false;sweepAttempts.clear();
+            report("Обход · чередую расстановку и прокачку до 10 действий");
+        }
+        if(u.retired())report("Обход · юнит "+std::to_string(idx+1)+" · 10 неудач, пропускаю до конца матча");
+    }
+    void sweepStep(bool upgrading,int key){
+        if(!sweepLeft)return;
+        --sweepLeft;sweepUpgrade=!upgrading;
+        if(!upgrading){lastCardX=key;++sweepAttempts[key];}
+        report("Обход · "+std::to_string(10-sweepLeft)+"/10 · "+
+               (upgrading?"проверяю юнита "+std::to_string(key+1):"выбираю карточку x="+std::to_string(key)));
+    }
+    int sweepCard(const vector<Card>& deck,int cash,double t)const{
+        int winner=-1;
+        auto rank=[&](int i){
+            auto it=slots.find(deck[i].x);
+            int made=it==slots.end()?0:it->second.made;
+            // Even an unsuccessful placement counts toward this round.
+            auto tried=sweepAttempts.find(deck[i].x);
+            int attempts=tried==sweepAttempts.end()?0:tried->second;
+            return std::tuple(attempts,made>0,deck[i].x<=lastCardX,deck[i].x);
+        };
+        for(int i=0;i<int(deck.size());++i){
+            auto c=deck[i];auto it=slots.find(c.x);
+            if(c.cost<=0||c.cost>cash||c.x<=0)continue;
+            if(it!=slots.end()&&(it->second.full()||it->second.next>t))continue;
+            if(winner<0||rank(i)<rank(winner))winner=i;
+        }
+        return winner;
+    }
     int deployedCount()const{
         int total=0;
         for(auto& [key,slot]:slots)total+=slot.made;
@@ -910,6 +952,7 @@ struct Session{
         }
     }
     void reset(){
+        sweepLeft=lastCardX=0;sweepUpgrade=false;sweepAttempts.clear();
         firstSpots.clear();milestoneSaved=false;openingVetoes=0;
         fundsRetry=scoutSteps=exitScans=0;scoutDue=scanReport=0;resultAt=stalledAt=0;recoveryChecks=0;offscreen.clear();preferUpgrade=false;quotes.clear();baseStats.clear();upgradesByCard.clear();recommended=0;allowUpgrade=0;attempt.reset();closing=false;closeFailures=0;recheckFunds=false;zeroAt=lostHudAt=0;steps.clear();cameraView.clear();finalViewKey.clear();guided=0;learnedPitch=0;cameraFrozen=false;
         postedMenu={};menuUntil=0;playing=resultSeen=voted=switched=chain=false;
@@ -1380,6 +1423,8 @@ struct Session{
         const int openingCash=before.open?-1:balance(f);
         const double openingTime=now();
         if(!board(f)||vote(f)||outcome(f).state!=Outcome::unknown)return;
+        if(unit.retired()){if(before.open)close();return;}
+        auto failAndClose=[&]{failedVisit(idx);close();};
         if(!before.open){
             if(placed(f).limit>0)return;
             unit.lastVisit=++visit;
@@ -1389,10 +1434,11 @@ struct Session{
             int offset=delta.y;
             auto origin=trackBase(f,unit.base);
             P q=origin+P(delta.x,-offset);
-            if(q.y<34){unit.next=now()+3;unit.miss++;return;}
+            if(q.y<34){unit.next=now()+3;unit.miss++;failedVisit(idx);return;}
             io.aim(q);auto aim=read(64);
             if(!board(aim)||panel(aim).open||vote(aim)||placed(aim).limit>0)return;
             io.press(q);
+            sweepStep(true,idx);
             if(shared){
                 awaitPanel=idx;awaitOffset=offset;awaitPanelUntil=now()+20;
                 next=now()+.32;report("Открываю панель · передаю мышь следующему окну");return;
@@ -1407,43 +1453,49 @@ struct Session{
 
         }
         if(!unit.identifies(before)){
-            unit.next=now()+3;unit.miss++;report("Выбран соседний юнит · уточняю точку");close();return;
+            unit.next=now()+3;unit.miss++;report("Выбран соседний юнит · уточняю точку");failAndClose();return;
         }
         relink(unit,before);
+        if(unit.retired()){close();return;}
         if(unit.title.empty()&&!before.name.empty()&&cv::countNonZero(before.name)>12)
             unit.title=before.name.clone();
         unit.verifiedPanel=true;
         if(before.level>0)unit.level=before.level;
         if(!unit.slot&&!near(unit.base,owned,8))owned.push_back(unit.base);
         panelIndex=idx;
-        bool layout=!before.offer&&priceLayout(f,before);
-        if(!before.offer){
-            bool maxSeen=before.maximum;
-            f=read(150);before=panel(f);
-            if(!before.open||!unit.identifies(before)){unit.next=now()+2;close();return;}
-            if(maxSeen&&before.maximum&&!before.offer){
-                unit.maximum=true;unit.price=0;
+        if(!before.offer||before.maximum){
+            // A pointer over A can make MAX look like a price. Reacquire two
+            // frames off the button, and never turn a MAX frame into an offer.
+            io.aim({160,33});
+            auto clean=read(120);auto first=panel(clean);
+            auto checked=read(130);auto second=panel(checked);
+            auto valid=[&](const Mat& frame,const Panel& p){
+                return p.open&&p.buy==before.buy&&unit.identifies(p)&&board(frame)&&
+                    !vote(frame)&&outcome(frame).state==Outcome::unknown&&placed(frame).limit<0;
+            };
+            if(!valid(clean,first)||!valid(checked,second)||changedUnit(first,second)||
+               changedUnit(before,first)){
+                unit.next=now()+1;report("Сменилась цель улучшения");failAndClose();return;
+            }
+            if(first.maximum&&second.maximum&&!first.offer&&!second.offer){
+                unit.maximum=true;unit.price=0;unit.priceUntil=0;buildNext=true;
                 report("MAX подтверждён дважды · перехожу к следующему юниту");close();return;
             }
-        }
-        if(!before.offer){
-            io.aim({231,93});
-            auto clean=read(245);auto retry=panel(clean);
-            if(!board(clean)||vote(clean)||!retry.open)return;
-            if(changedUnit(before,retry)||!unit.identifies(retry)){
-                unit.next=now()+1;report("Сменилась цель улучшения");close();return;
+            if(before.maximum||first.maximum||second.maximum){
+                report("MAX неустойчив · пропускаю покупку");failAndClose();return;
             }
-            if(!retry.offer&&layout&&priceLayout(f,before)&&priceLayout(clean,retry)&&
-               before.level==retry.level&&unit.identifies(retry)){
-                retry.offer=true; // unknown amount, bounded by the usual confirmation checks
+            if(!second.offer&&priceLayout(f,before)&&priceLayout(clean,first)&&priceLayout(checked,second)&&
+               first.level==second.level&&before.level==first.level){
+                second.offer=true;
                 report("Цена нечёткая · кнопка и юнит подтверждены трижды");
             }
-            if(!retry.offer){
+            if(!second.offer||different(first,second)){
                 unit.next=now()+std::min(18,3*(++unit.noOffer));unit.miss++;
-                failure("Не читается кнопка улучшения · проверю следующего юнита",clean);close();return;
+                failure("Не читается кнопка улучшения · проверю следующего юнита",checked);failAndClose();return;
             }
-            f=clean;before=retry;
+            f=checked;before=second;
         }
+        bool layout=before.price<0&&priceLayout(f,before);
         int cash=balance(f);
         int repeatedPrice=0;
         // Re-read the actual balance and quote before caching an unaffordable upgrade.
@@ -1452,9 +1504,9 @@ struct Session{
             auto second=read(160);auto offer=panel(second);
             if(!offer.offer&&before.price<0&&layout&&priceLayout(second,offer)&&unit.identifies(offer))
                 offer.offer=true;
-            if(!offer.offer||different(before,offer)){
+            if(!offer.offer||offer.maximum||different(before,offer)){
                 report("Изменилась панель · перепроверяю цену");
-                unit.next=now()+.5;close();return;
+                unit.next=now()+.5;failAndClose();return;
             }
             int reread=balance(second);
             if(reread>=0)cash=reread;
@@ -1486,21 +1538,21 @@ struct Session{
             string msg="Цена на боковой панели не подтверждена · юнит "+std::to_string(idx+1)+
                 " · отложен на "+std::to_string(delay)+" с";
             if(unit.noOffer==2)failure(msg,f);else report(msg);
-            close();return;
+            failAndClose();return;
         }
         io.aim(panelPoint(f,before,{253,127}));
         auto hovered=read(95);auto active=panel(hovered);
         if(!active.open||changedUnit(before,active)||!board(hovered)||vote(hovered)||active.maximum){
-            unit.next=now()+1;report("Панель изменилась при наведении");close();return;
+            unit.next=now()+1;report("Панель изменилась при наведении");failAndClose();return;
         }
         // When the hovered digits are tinted, recheck the full dollar offer off hover.
         if(!active.offer||different(before,active)){
             io.aim({231,93});
             auto clean=read(110);auto original=panel(clean);
             if(!original.offer&&layout&&before.price<0&&priceLayout(clean,original)&&unit.identifies(original))original.offer=true;
-            if(!original.offer||different(before,original)){report("Цена не подтверждена");close();return;}
+            if(!original.offer||original.maximum||different(before,original)){report("Цена не подтверждена");failAndClose();return;}
             io.aim(panelPoint(f,before,{253,127}));hovered=read(80);active=panel(hovered);
-            if(!active.open||active.maximum||changedUnit(original,active)||!board(hovered)||vote(hovered)){close();return;}
+            if(!active.open||active.maximum||changedUnit(original,active)||!board(hovered)||vote(hovered)){failAndClose();return;}
             // Confirm the price twice with the pointer away from the button.
             if(original.price>0&&original.price==before.price)active.price=original.price;
             if(balance(clean)>=0)cash=balance(clean);
@@ -1515,16 +1567,16 @@ struct Session{
         repeatedPrice=before.price==active.price?cost:0;
         if(before.buy.x&&repeatedPrice<=0){
             unit.next=now()+1;buildNext=true;
-            report("Боковая панель · перепроверю цену без наведения");close();return;
+            report("Боковая панель · перепроверю цену без наведения");failAndClose();return;
         }
         if(cost<=0&&(!active.offer||!before.offer)){
-            unit.next=now()+1;report("Перепроверю кнопку улучшения");close();return;
+            unit.next=now()+1;report("Перепроверю кнопку улучшения");failAndClose();return;
         }
         // The last clean quote and balance belong to this selection only.
         int visible=balance(hovered);
         if(visible>=0)cash=visible;
         else if(cost<=0||before.price!=cost)cash=-1;
-        if(!unit.identifies(active)){unit.next=now()+2;failure("Название юнита при наведении изменилось",hovered);close();return;}
+        if(!unit.identifies(active)){unit.next=now()+2;failure("Название юнита при наведении изменилось",hovered);failAndClose();return;}
         if(cash<0||(cost>0&&cash<cost)){defer(cash,cost);return;}
         if(outcome(hovered).state!=Outcome::unknown||placed(hovered).limit>0)return;
         if(job.opt.field&&unit.slot&&before.offer&&active.offer){
@@ -1536,7 +1588,7 @@ struct Session{
                 if(level==1&&unit.level==1)baseStats[unit.slot]=stats.current;
             }
             if(repeatedPrice>0)quotes[key]={cost,now()+25};
-            if(now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
+            if(!sweepLeft&&now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
                 auto visibleDeck=cards(hovered);
                 int candidate=betterBuild(visibleDeck,cash,cost,unit);
                 if(candidate>=0&&job.opt.infinite&&deployedCount()>=3&&cost>0&&
@@ -1553,7 +1605,9 @@ struct Session{
         if(cost>0)unit.clearBlind();
         else if(unit.waiting(cash,now())){close();return;}
         auto upgradeButton=panelPoint(hovered,active,{253,127});
-        if(upgradeButton!=panelPoint(f,before,{253,127}))return;
+        if(upgradeButton!=panelPoint(f,before,{253,127})||active.maximum||before.maximum||unit.retired()){
+            failAndClose();return;
+        }
         if(urgent())return;
         io.press(upgradeButton);
         if(crowded)upgradeTicket=UpgradeTicket{idx,active,cash,cost,now()};
@@ -1588,14 +1642,14 @@ struct Session{
         }
         if(bought){
             if(history.preference>=0&&history.executed<0)history.executed=1;
-            unit.clearBlind();
+            unit.failedVisits=0;unit.noOffer=0;unit.clearBlind();
             if(cost>0&&unit.slot)quotes[{unit.slot,std::max(1,unit.level)}]={cost,now()+90};
             if(updated.maximum&&previous.maximum&&unit.identifies(updated)&&unit.identifies(previous))unit.maximum=true;
             unit.level=updated.level>unit.level?updated.level:unit.level+1;unit.miss=0;unit.price=updated.price==cost?0:updated.price;unit.priceUntil=now()+55;upgrades++;lastUpgrade=now();
             unit.next=now()+.4;
             report("Подтверждено улучшений · "+std::to_string(upgrades));
             if(!updated.open){panelIndex=-1;return;}
-            if(updated.offer&&now()-lastBuy>6&&unit.level%3!=0&&!shared){
+            if(!unit.retired()&&!sweepLeft&&updated.offer&&now()-lastBuy>6&&unit.level%3!=0&&!shared&&upgradeTarget(std::max(0,cash-cost))<0){
                 chain=true;next=unit.next;return;
             }
         }else{
@@ -1606,6 +1660,7 @@ struct Session{
                 unit.price=cost;unit.priceUntil=now()+8;
                 unit.next=now()+std::min(15,2+unit.miss*3);unit.miss++;
             }
+            failedVisit(idx);
             failure("Улучшение не подтверждено · смена юнита",read());
         }
         close();
@@ -1614,7 +1669,7 @@ struct Session{
         double best=1e9;int target=-1;
         for(int i=0;i<int(units.size());i++){
             auto& u=units[i];
-            if(u.maximum||u.waiting(cash,now())||u.next>now()||knownPrice(u)>cash)continue;
+            if(u.retired()||u.waiting(cash,now())||u.next>now()||knownPrice(u)>cash)continue;
             if(!u.slot&&!u.verifiedPanel&&u.miss>=2)continue;
             if(u.miss>=8&&u.next>now()-12)continue;
             double score=u.lastVisit+(!u.slot&&!u.verifiedPanel?9.:0.)+
@@ -1818,7 +1873,7 @@ struct Session{
             selectionCash=balance(fresh);selectionTime=now();
             io.aim(key);
             io.wait(shared?90:80);
-            io.press(key);pending=recent=card;recentAt=now();cancelTries=0;
+            io.press(key);sweepStep(false,card.x);pending=recent=card;recentAt=now();cancelTries=0;
             report("Клик по карточке $"+std::to_string(card.cost)+" · портрет "+std::to_string(key.x)+","+std::to_string(key.y));
         }
         auto chosen=read(crowded?110:shared?130:175);
@@ -3397,7 +3452,7 @@ struct Session{
             if(!p.open&&now()<awaitPanelUntil-(shared?19.2:0.)){next=now()+.16;return;}
             awaitPanel=-1;
             unit.next=now()+(unit.slot?std::min(12.,1.+unit.miss*1.5):std::min(60.,6.+unit.miss*15.));
-            unit.miss++;failure("Панель не подтверждена · проверю другую точку",frame);
+            unit.miss++;failedVisit(idx);failure("Панель не подтверждена · проверю другую точку",frame);
         }
         if(p.open){
             if(panelIndex>=0&&panelIndex<int(units.size())&&units[panelIndex].next>now()){
@@ -3656,6 +3711,11 @@ struct Session{
             }
         }
         if(unused>=0)due=false;
+        if(sweepLeft){
+            pick=sweepCard(deck,cash,now());
+            due=target>=0&&(pick<0||sweepUpgrade);
+            if(due)allowUpgrade=now()+10;
+        }
         if(due){preferUpgrade=false;lastProbe=now();buildNext=affordable;upgrade(target,frame);return;}
         if(pick>=0){
             auto sites=plan.sites(owned,failed,job.opt.infinite,expand);
@@ -3687,7 +3747,7 @@ struct Session{
         }
         if(shared&&cheapest>cash&&!pending&&!receipt){
             waitCash=cheapest;
-            for(auto& u:units)if(!u.maximum){
+            for(auto& u:units)if(!u.retired()){
                 int known=knownPrice(u);
                 if(!known){if(deployedCount()>=3||stall>=15)waitCash=0;break;}
                 waitCash=std::min(waitCash,known);
