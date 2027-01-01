@@ -478,7 +478,7 @@ struct Unit{
     int failedCash=-1,blindMiss=0;
     double retryAt=0;
     bool waiting(int cash,double t)const{
-        return (trialCash>=0&&cash<=trialCash)||(failedCash>=0&&t<retryAt&&cash<failedCash+std::max(250,failedCash/2));
+        return (trialCash>=0&&t<retryAt&&cash<=trialCash)||(failedCash>=0&&t<retryAt&&cash<failedCash+std::max(250,failedCash/2));
     }
     void deferBlind(int cash,double t){
         failedCash=cash;blindMiss=std::min(4,blindMiss+1);
@@ -1643,7 +1643,10 @@ struct Session{
         }
         int cost=std::max(before.price,active.price);
         repeatedPrice=before.price==active.price?cost:0;
-        if(trial&&(cost>0||active.buy!=before.buy||active.dismiss!=before.dismiss||!compactOffer(hovered,active))){
+        // Both clean frames already passed compactOffer. Hover can cover the price.
+        // Never accept a moved panel, a new price, MAX or a different unit.
+        if(trial&&(cost>0||active.buy!=before.buy||active.dismiss!=before.dismiss||
+                   active.level!=before.level||!active.offer||!unit.identifies(active))){
             skipReading("Кнопка изменилась при наведении");return;
         }
         if(before.buy.x&&!trial&&repeatedPrice<=0){
@@ -1669,7 +1672,7 @@ struct Session{
                 if(level==1&&unit.level==1)baseStats[unit.slot]=stats.current;
             }
             if(repeatedPrice>0)quotes[key]={cost,now()+25};
-            if(!trial&&!sweepLeft&&now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
+            if(cost>0&&!trial&&!sweepLeft&&now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
                 auto visibleDeck=cards(hovered);
                 int candidate=betterBuild(visibleDeck,cash,cost,unit);
                 if(candidate>=0&&job.opt.infinite&&deployedCount()>=3&&cost>0&&
@@ -1693,7 +1696,7 @@ struct Session{
         if(trial&&(cash<=0||unit.waiting(cash,now())||knownPrice(unit)>cash)){unit.next=now()+2;close();return;}
         io.press(upgradeButton);
         if(trial){
-            unit.trialCash=cash;
+            unit.trialCash=cash;unit.retryAt=now()+30;
             report("Пробная прокачка · юнит "+std::to_string(idx+1)+" · кнопку подтвердил дважды");
         }
         if(crowded)upgradeTicket=UpgradeTicket{idx,active,cash,cost,now()};
@@ -1756,8 +1759,8 @@ struct Session{
         }else{
             if(cost<=0){
                 if(trial){
-                    unit.trialCash=cash;
-                    report("Пробная прокачка без подтверждения · сменю юнита до нового дохода");
+                    unit.trialCash=cash;unit.retryAt=now()+30;
+                    report("Пробная прокачка без подтверждения · сменю юнита до нового дохода или повторной проверки");
                 }else unit.deferBlind(cash,now());
                 unit.next=now()+1.5;
                 report("Цена не прочитана · жду роста баланса или повторной проверки этого юнита");

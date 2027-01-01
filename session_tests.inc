@@ -175,6 +175,13 @@ int testSessions(const std::filesystem::path& data){
     if(a.upgradeTarget(3200)!=-1||b.upgradeTarget(3200)!=0||
        a.upgradeTarget(4500)!=0||a.units[0].waiting(3000,now()+9))return 202;
     b.units.clear();a.units[0].clearBlind();
+    {
+        Unit u(P{100,100},114);
+        u.trialCash=3000;u.retryAt=130;
+        if(!u.waiting(3000,101)||u.waiting(3001,101)||u.waiting(3000,131))return 20101;
+        u.maximum=true;
+        if(!u.retired())return 20102;
+    }
     a.units[0].maximum=true;
     a.units.push_back({{110,92},137});a.units.push_back({{126,91},183});
     if(a.upgradeTarget(700000)!=1)return 132;

@@ -870,7 +870,7 @@ bool compactOffer(const Mat& frame,const Panel& p){
        std::abs(bands[0].y+bands[0].height/2-27)>5||bands[1].x<16||
        bands[1].width<5||bands[1].height<20)return false;
     auto glyphs=runs(binary.rowRange(bands[1].x,bands[1].br().x));
-    return glyphs.size()>=3&&glyphs.size()<=5;
+    return glyphs.size()>=2&&glyphs.size()<=6;
 }
 UpgradeStats readStats(const Mat& frame,const Panel& p){
     if(!p.open||p.maximum||frame.empty())return {};
