@@ -601,8 +601,26 @@ struct Session{
     int sweepLeft=0,lastCardX=0;
     bool sweepUpgrade=false;
     std::map<int,int> sweepAttempts;
+    // Independent per-window rotation. No price cache or placement strategy
+    // participates in picking a tower. Yield a build turn between visits.
+    size_t upgradeCursor=0;
+    bool yieldToBuild=false;
+    int roundTarget(double t)const{
+        for(size_t n=0;n<units.size();++n){
+            size_t i=(upgradeCursor+n)%units.size();
+            const auto& u=units[i];
+            if(u.maximum||u.next>t||(!u.slot&&!u.verifiedPanel&&u.miss>=2))continue;
+            return int(i);
+        }
+        return -1;
+    }
     void failedVisit(int idx){
         auto& u=units[idx];
+        if(job.opt.forceAll){
+            u.failedVisits=std::min(10,u.failedVisits+1);
+            u.next=now()+std::min(10,2+u.failedVisits);
+            return;
+        }
         if(u.retired())return;
         ++u.failedVisits;
         u.next=std::max(u.next,now()+std::min(15.,1.5*u.failedVisits));
@@ -669,6 +687,7 @@ struct Session{
         for(const auto& item:slots)lostUnits+=item.second.made;
         for(auto u:units)if(u.slot){u.base={};offscreen.push_back(u);}
         if(lostUnits)report("Камера изменилась · сохраняю юнитов "+std::to_string(lostUnits));
+        upgradeCursor=0;yieldToBuild=false;
         clearSites();owned.clear();units.clear();lastScan=0;geometry={};fromMemory=false;
         panelIndex=awaitPanel=-1;chain=false;lockedRoad.release();lastLock=0;
     }
@@ -993,6 +1012,7 @@ struct Session{
     }
     void reset(){
         lobbyCandidate=0;openingLog={};
+        upgradeCursor=0;yieldToBuild=false;
         sweepLeft=lastCardX=0;sweepUpgrade=false;sweepAttempts.clear();
         firstSpots.clear();milestoneSaved=false;openingVetoes=0;
         fundsRetry=scoutSteps=exitScans=0;scoutDue=scanReport=0;resultAt=stalledAt=0;recoveryChecks=0;offscreen.clear();preferUpgrade=false;quotes.clear();baseStats.clear();upgradesByCard.clear();recommended=0;allowUpgrade=0;attempt.reset();closing=false;closeFailures=0;recheckFunds=false;zeroAt=lostHudAt=0;steps.clear();cameraView.clear();finalViewKey.clear();guided=0;learnedPitch=0;cameraFrozen=false;
@@ -1460,13 +1480,82 @@ struct Session{
         closeAfter=now()+(closeFailures<3?.35:1.2);
         report("Закрытие не подтверждено · повторная проверка крестика");
     }
+    bool roundStep(const Mat& frame,bool buildTurn){
+        if(!job.opt.forceAll||!playing||resultSeen||pending||receipt||upgradeTicket||
+           awaitPanel>=0||closing||panelIndex>=0||urgent()||now()-lastProbe<1.6)return false;
+        if(buildTurn&&yieldToBuild){yieldToBuild=false;return false;}
+        if(!board(frame)||panel(frame).open||vote(frame)||placed(frame).limit>=0||
+           outcome(frame).state!=Outcome::unknown)return false;
+        if(lostUnits>0)discover(frame);
+        int idx=roundTarget(now());
+        if(idx<0)return false;
+        if(buildTurn&&deployedCount()==1&&now()-lastBuy<5)return false;
+        upgradeCursor=(idx+1)%units.size();
+        yieldToBuild=true;lastProbe=now();buildNext=true;waitCash=0;
+        report("Качать всех · проверяю юнита "+std::to_string(idx+1)+"/"+std::to_string(units.size()));
+        upgrade(idx,frame);
+        return true;
+    }
+    // An already open panel need not have an entry in the placement log.
+    // Keep its receipt separate. Never invent a position or attribute it to a neighbour.
+    Unit unassigned{P{}};
+    string targetName(int idx)const{
+        return idx<0?"открытая панель":"юнит "+std::to_string(idx+1);
+    }
+    void pressRoundUpgrade(int idx,const Panel& opened){
+        auto& unit=idx<0?unassigned:units[idx];
+        const string id="Качать всех · "+targetName(idx)+" · ";
+        auto skip=[&](const string& reason,const Mat& shot){
+            unit.next=now()+3;
+            if(++unit.noOffer==2)failure(id+reason,shot);else report(id+reason);
+            close();
+        };
+        auto same=[&](const Mat& shot,const Panel& p){
+            return p.open&&p.buy==opened.buy&&p.dismiss==opened.dismiss&&
+                p.top==opened.top&&p.height==opened.height&&!p.name.empty()&&
+                cv::countNonZero(p.name)>=12&&unit.identifies(p)&&!changedUnit(opened,p)&&
+                board(shot)&&!vote(shot)&&placed(shot).limit<0&&outcome(shot).state==Outcome::unknown;
+        };
+        io.aim({160,33});
+        auto f1=read(85);auto a=panel(f1);
+        auto f2=read(100);auto b=panel(f2);
+        if(!same(f1,a)||!same(f2,b)||changedUnit(a,b)){
+            skip("панель или цель изменилась",f2);return;
+        }
+        if(a.maximum&&b.maximum){
+            unit.maximum=true;unit.noOffer=0;unit.price=0;
+            report(id+"MAX подтверждён дважды");close();return;
+        }
+        if(opened.maximum||a.maximum||b.maximum||
+           !upgradeSurface(f1,a)||!upgradeSurface(f2,b)){
+            skip("зелёная кнопка не подтверждена",f2);return;
+        }
+        auto point=panelPoint(f2,b,{253,127});
+        if(urgent())return;
+        io.aim(point);auto hover=read(85);auto c=panel(hover);
+        if(!same(hover,c)||c.maximum||changedUnit(b,c)||panelPoint(hover,c,{253,127})!=point){
+            skip("кнопка или цель сменилась при наведении",hover);return;
+        }
+        // Only evidence for the receipt. Neither OCR value can veto a press.
+        int quote=a.price>0&&a.price==b.price?a.price:-1;
+        int cash=balance(f2);
+        if(urgent())return;
+        io.press(point);
+        unit.noOffer=0;unit.clearBlind();
+        report("Нажал улучшение · "+targetName(idx)+" · Качать всех · "+
+            (quote>0?"цена $"+std::to_string(quote):"цена не читается")+" · "+
+            (cash>=0?"баланс $"+std::to_string(cash):"баланс не читается"));
+        if(crowded){upgradeTicket=UpgradeTicket{idx,b,cash,quote,now()};next=now()+.28;return;}
+        io.wait(85);io.aim({231,93});
+        verifyUpgrade(idx,b,cash,quote);
+    }
     void upgrade(int idx,Mat f){
         if(idx<0||idx>=int(units.size())){close();return;}
         auto& unit=units[idx];auto before=panel(f);
         const int openingCash=before.open?-1:balance(f);
         const double openingTime=now();
         if(!board(f)||vote(f)||outcome(f).state!=Outcome::unknown)return;
-        if(unit.retired()){if(before.open)close();return;}
+        if(unit.maximum||(!job.opt.forceAll&&unit.retired())){if(before.open)close();return;}
         auto deferSelection=[&]{unit.next=std::max(unit.next,now()+1.5);close();};
         auto skipReading=[&](const string& reason){
             int delay=unit.deferUnreadable(now());buildNext=true;
@@ -1514,13 +1603,14 @@ struct Session{
             unit.next=now()+3;unit.miss++;report("Выбран соседний юнит · уточняю точку");deferSelection();return;
         }
         relink(unit,before);
-        if(unit.retired()){close();return;}
+        if(unit.maximum||(!job.opt.forceAll&&unit.retired())){close();return;}
         if(unit.title.empty()&&!before.name.empty()&&cv::countNonZero(before.name)>12)
             unit.title=before.name.clone();
         unit.verifiedPanel=true;
         if(before.level>0)unit.level=before.level;
         if(!unit.slot&&!near(unit.base,owned,8))owned.push_back(unit.base);
         panelIndex=idx;
+        if(job.opt.forceAll){pressRoundUpgrade(idx,before);return;}
         if(!before.offer||before.maximum){
             // A pointer over A can make MAX look like a price. Reacquire two
             // frames off the button, and never turn a MAX frame into an offer.
@@ -1706,7 +1796,7 @@ struct Session{
         verifyUpgrade(idx,active,cash,cost);
     }
     void verifyUpgrade(int idx,const Panel& active,int cash,int cost,Mat first={}){
-        auto& unit=units[idx];
+        auto& unit=idx<0?unassigned:units[idx];
         bool bought=false;Panel updated,previous;
         int remaining=-1;
         const bool trial=active.buy.x&&cost<=0;
@@ -1728,7 +1818,7 @@ struct Session{
                          (updated.maximum&&previous.maximum&&!active.maximum)||
                          (changedUnit(active,updated)&&changedUnit(active,previous)&&
                           updated.price>0&&active.price>0&&updated.price!=active.price));
-            if(trial){
+            if(trial||job.opt.forceAll){
                 // The same layout and title must remain present. A small cash
                 // fluctuation alone cannot confirm a blind purchase.
                 bool same=updated.open&&previous.open&&updated.buy==active.buy&&previous.buy==active.buy&&
@@ -1738,24 +1828,46 @@ struct Session{
                     !different(previous,updated);
                 bool evolved=same&&changedUnit(active,updated)&&changedUnit(active,previous);
                 bool debit=proof.observe(value,false);
-                if(same&&(stable||(evolved&&debit))){bought=true;break;}
+                bool statsChanged=false;
+                if(job.opt.forceAll&&evolved&&active.stamp.size()==updated.stamp.size()){
+                    // Compare the lower stats only. Name, price and hover tint are outside it.
+                    auto stats=[](const Panel& p){
+                        auto s=p.stamp;
+                        return s(viewport(s,.02,.34,.96,.6));
+                    };
+                    Mat delta;cv::absdiff(stats(active),stats(updated),delta);
+                    statsChanged=cv::countNonZero(delta.reshape(1)>80)>60;
+                }
+                if(same&&(stable||(evolved&&debit)||statsChanged)){bought=true;break;}
             }else if(proof.observe(value,stable)){bought=true;break;}
             previous=updated;
         }
         if(bought){
             if(history.preference>=0&&history.executed<0)history.executed=1;
             afterPurchase(remaining);
-            if(trial)report("Пробная прокачка подтверждена · юнит "+std::to_string(idx+1));
+            if(trial&&!job.opt.forceAll)report("Пробная прокачка подтверждена · юнит "+std::to_string(idx+1));
             unit.failedVisits=0;unit.noOffer=0;unit.clearBlind();
             if(cost>0&&unit.slot)quotes[{unit.slot,std::max(1,unit.level)}]={cost,now()+90};
             if(updated.maximum&&previous.maximum&&unit.identifies(updated)&&unit.identifies(previous))unit.maximum=true;
             unit.level=updated.level>unit.level?updated.level:unit.level+1;unit.miss=0;unit.price=updated.price==cost?0:updated.price;unit.priceUntil=now()+55;upgrades++;lastUpgrade=now();
             unit.next=now()+.4;
-            report("Подтверждено улучшений · "+std::to_string(upgrades));
+            report("Подтверждено улучшений · "+std::to_string(upgrades)+" · "+targetName(idx));
+            if(job.opt.forceAll){
+                unit.next=now()+1.6;
+                if(updated.open)close();else panelIndex=-1;
+                return;
+            }
             if(!updated.open){panelIndex=-1;return;}
             if(!unit.retired()&&!sweepLeft&&updated.offer&&now()-lastBuy>6&&unit.level%3!=0&&!shared&&upgradeTarget(std::max(0,cash-cost))<0){
                 chain=true;next=unit.next;return;
             }
+        }else if(job.opt.forceAll){
+            if(idx<0){report("Улучшение не подтверждено · открытая панель");close();return;}
+            failedVisit(idx);
+            int delay=std::min(10,2+unit.failedVisits);
+            auto text="Улучшение не подтверждено · юнит "+std::to_string(idx+1)+
+                " · следующий юнит, повтор не раньше "+std::to_string(delay)+" с";
+            if(unit.failedVisits==2)failure(text,read());else report(text);
         }else{
             if(cost<=0){
                 if(trial){
@@ -1774,6 +1886,8 @@ struct Session{
         close();
     }
     int upgradeTarget(int cash){
+        // The rotating scheduler owns upgrades in this mode.
+        if(job.opt.forceAll)return -1;
         double best=1e9;int target=-1;
         for(int i=0;i<int(units.size());i++){
             auto& u=units[i];
@@ -3526,7 +3640,8 @@ struct Session{
         if(upgradeTicket){
             // The input lane has been released. Only collect evidence for the original press.
             auto ticket=*upgradeTicket;upgradeTicket.reset();
-            if(ticket.index>=0&&ticket.index<int(units.size())&&now()-ticket.time<20){
+            if(((ticket.index>=0&&ticket.index<int(units.size()))||
+                (ticket.index==-1&&job.opt.forceAll))&&now()-ticket.time<20){
                 verifyUpgrade(ticket.index,ticket.panel,ticket.cash,ticket.cost,frame);
                 return;
             }
@@ -3589,8 +3704,17 @@ struct Session{
             awaitPanel=-1;
             unit.next=now()+(unit.slot?std::min(12.,1.+unit.miss*1.5):std::min(60.,6.+unit.miss*15.));
             unit.miss++;failedVisit(idx);failure("Панель не подтверждена · проверю другую точку",frame);
+            if(p.open){close();return;}
         }
         if(p.open){
+            if(job.opt.forceAll&&panelIndex<0&&!receipt&&!pending&&now()-lastProbe>=1.6&&
+               !resultSeen&&placed(frame).limit<0&&!urgent()){
+                unassigned=Unit{P{}};
+                unassigned.title=p.name.clone();
+                lastProbe=now();
+                pressRoundUpgrade(-1,p);
+                return;
+            }
             if(panelIndex>=0&&panelIndex<int(units.size())&&units[panelIndex].next>now()){
                 if(!chain&&closeAfter==0)close();
                 next=now()+.15;return;
@@ -3708,6 +3832,7 @@ struct Session{
                 if(still)lastLock=now();
                 if(still||(stationary&&now()-lastLock<12)){
                     // Fixed ground coordinates remain usable for upgrades only.
+                    if(roundStep(frame,false))return;
                     int value=balance(frame);
                     int idx=value>=0?upgradeTarget(value):-1;
                     if(idx>=0&&units[idx].slot&&now()-lastProbe>=2&&placed(frame).limit<0&&
@@ -3737,6 +3862,7 @@ struct Session{
         }
         missingExit=0;
         if(!job.opt.infinite&&!crowded&&(!shared||(deployedCount()>=2&&upgrades>0))&&adjustSpeed(frame))return;
+        if(roundStep(frame,true))return;
         int cash=balance(frame);
         if(cash<0&&(unreadable%3==0||(unseen>0&&recent&&now()-recentAt<6))&&!urgent()){
             io.aim({160,33});frame=read(120);
@@ -3799,7 +3925,7 @@ struct Session{
             if(unused>=0)pick=unused;
         }
         int target=upgradeTarget(cash);
-        if(deployed&&lostUnits>0&&target<0){
+        if(deployed&&lostUnits>0&&target<0&&!job.opt.forceAll){
             discover(frame);target=upgradeTarget(cash);
         }
         int quote=target>=0?knownPrice(units[target]):0;
@@ -3891,7 +4017,7 @@ struct Session{
                    (maximum==known&&known?" · жду изменения поля":" · перепроверю доступные улучшения"));
             next=now()+.55;return;
         }
-        if(shared&&cheapest>cash&&!pending&&!receipt){
+        if(shared&&cheapest>cash&&!pending&&!receipt&&!(job.opt.forceAll&&!units.empty())){
             waitCash=cheapest;
             for(auto& u:units)if(!u.retired()){
                 int known=knownPrice(u);

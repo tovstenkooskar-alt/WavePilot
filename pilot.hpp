@@ -35,7 +35,7 @@ inline Rect viewport(const Mat& m,double x,double y,double w,double h){
 }
 struct Card { int x=0, cost=-1, portraitY=161; };
 struct Counter {int count=-1,limit=-1; bool full() const{return limit>0&&count>=limit;} bool operator==(const Counter&)const=default;};
-struct Panel {bool open=false, offer=false;int price=-1; Mat stamp; bool maximum=false; int level=-1; Mat name; int top=0,height=0; P buy{},dismiss{};};
+struct Panel {bool open=false, offer=false;int price=-1; Mat stamp; bool maximum=false; int level=-1; Mat name; int top=0,height=0; P buy{},dismiss{}; bool upgradeRim=false;};
 struct Stats {
     double damage=0,range=0,cooldown=0;
     bool valid()const{return damage>0&&damage<1e7&&range>0&&range<300&&cooldown>=.05&&cooldown<=60;}
@@ -49,6 +49,7 @@ struct UpgradeStats {
         next.cooldown>=current.cooldown*.15&&next.cooldown<=current.cooldown*2;}
     bool operator==(const UpgradeStats&)const=default;
 };
+bool upgradeSurface(const Mat&,const Panel&);
 bool compactOffer(const Mat&,const Panel&);
 UpgradeStats readStats(const Mat&,const Panel&);
 inline bool buildInstead(int cost,int upgrade,int remaining,const Stats& card,const UpgradeStats& change){
@@ -126,7 +127,7 @@ inline bool sameArea(Window a,Window b){
         std::abs(a.y-b.y)<=1&&std::abs(a.h-b.h)<=1;
 }
 vector<Window> enumerate();
-struct Options {int world=0,level=0,slot=1,delay=100; bool diagnostics=false,learn=false,infinite=false,turn=true,unlimited=true,win=true,loss=true,titles=true,transit=false,rejoin=false,field=false,privateServer=false;};
+struct Options {int world=0,level=0,slot=1,delay=100; bool diagnostics=false,learn=false,infinite=false,turn=true,unlimited=true,win=true,loss=true,titles=true,transit=false,rejoin=false,field=false,privateServer=false,forceAll=false;};
 inline void configureEntry(Options& o,bool homeEnabled,bool privateEnabled){
     o.rejoin=o.transit&&homeEnabled&&(privateEnabled||o.world>0||o.infinite);
     o.privateServer=o.rejoin&&privateEnabled;

@@ -8,10 +8,10 @@ using System.Drawing;
 using System.ComponentModel;
 using System.Collections.Generic;
 [assembly: AssemblyTitle("WavePilot Setup")]
-[assembly: AssemblyVersion("5.0.0.201")]
-[assembly: AssemblyInformationalVersion("5.0.0-rc.20.1")]
+[assembly: AssemblyVersion("5.0.0.202")]
+[assembly: AssemblyInformationalVersion("5.0.0-rc.20.2")]
 class Setup {
-    static readonly string AppName="WavePilot 5.0 RC 20.1";
+    static readonly string AppName="WavePilot 5.0 RC 20.2";
     static readonly string DefaultDir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs",AppName);
     static string Destination(string input) {
         string s=Environment.ExpandEnvironmentVariables(input.Trim().Trim('"')).Replace('/','\\');
@@ -78,7 +78,8 @@ class Setup {
                     const string lessons="teacher-endless-v1.txt";
                     var parent=Directory.GetParent(root);
                     if(parent!=null){
-                        string old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 20","Data",lessons);
+                        string old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 20.1","Data",lessons);
+                        if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 20","Data",lessons);
                         if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 18","Data",lessons);
                         if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 17","Data",lessons);
                         if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 16","Data",lessons);

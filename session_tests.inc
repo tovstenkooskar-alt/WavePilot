@@ -868,6 +868,134 @@ int testSessions(const std::filesystem::path& data){
         void wait(int)override{}
         string backend()override{return "replay";}
     } replay;
+    {
+        // Recreate a whole line of expensive towers, not just an isolated button.
+        auto ground=raw(data/"fullring.raw"),source=raw(data/"panel40.raw");
+        if(ground.empty()||source.empty())return 20201;
+        auto blind=[](Mat& frame){
+            frame(viewport(frame,.40,.17,.20,.08)).setTo(cv::Scalar::all(0));
+            auto label=frame(viewport(frame,244./320,121./180,18./320,12./180));
+            label.setTo(cv::Scalar::all(0));
+            // Fused price strokes with no separable digits or currency gap.
+            label(viewport(label,.15,.4,.7,.15)).setTo(cv::Scalar(0,200,0,255));
+        };
+        for(int w:{1280,1920,2560}){
+            Replay ui;
+            cv::resize(source,ui.frame,{w,w*9/16});
+            blind(ui.frame);
+            auto p=panel(ui.frame);
+            if(!board(ui.frame)||balance(ui.frame)>=0||p.price>0||p.offer||
+               priceLayout(ui.frame,p)||!upgradeSurface(ui.frame,p)){
+                fprintf(stderr,"RC202: %d blind fixture invalid board=%d balance=%d offer=%d rim=%d open=%d max=%d\n",
+                  w,int(board(ui.frame)),balance(ui.frame),int(p.offer),int(p.upgradeRim),int(p.open),int(p.maximum));
+                return 20202;
+            }
+            Session s(ui,two,[](int,const string&){},nullptr,{});
+            s.job.opt.forceAll=true;s.playing=s.shared=s.crowded=true;
+            s.units.emplace_back(P{120,84},137);
+            s.units[0].failedVisits=10;s.units[0].price=999999;s.units[0].priceUntil=now()+180;
+            s.upgrade(0,ui.frame);
+            if(!s.upgradeTicket||ui.clicks!=vector<P>{P(253,127)}||s.upgrades)return 20203;
+            auto ticket=*s.upgradeTicket;
+            s.upgradeTicket.reset();
+            s.verifyUpgrade(0,ticket.panel,ticket.cash,ticket.cost,ui.frame);
+            if(s.upgrades||s.units[0].next<=now()||s.roundTarget(now()+11)!=0)return 20204;
+            Replay deny;deny.frame=ui.frame.clone();
+            deny.frame(viewport(deny.frame,244./320,121./180,18./320,12./180)).setTo(cv::Scalar::all(0));
+            Session guard(deny,two,[](int,const string&){},nullptr,{});
+            guard.job.opt.forceAll=true;guard.shared=guard.crowded=guard.playing=true;
+            guard.units.emplace_back(P{120,84},137);
+            guard.upgrade(0,deny.frame);
+            if(guard.upgradeTicket||std::any_of(deny.clicks.begin(),deny.clicks.end(),
+                [](P q){return q!=P(308,53);}))return 20205;
+        }
+        for(auto job:{one,two}){
+            Replay io;cv::resize(source,io.frame,{1920,1080});blind(io.frame);
+            auto damaged=io.frame.clone();io.frame=ground.clone();
+            io.frame(viewport(io.frame,.40,.17,.2,.08)).setTo(cv::Scalar::all(0));
+            Session s(io,job,[](int,const string&){},nullptr,{});
+            s.playing=s.job.opt.forceAll=true;s.job.opt.field=true;s.shared=s.crowded=true;
+            for(int i=0;i<11;++i){
+                s.units.emplace_back(P{70+i*11,91},114);
+                auto& u=s.units.back();u.price=999999;u.priceUntil=now()+60;
+                u.trialCash=999999;u.retryAt=now()+60;u.failedVisits=10;
+            }
+            s.units[3].maximum=true;
+            for(int expected:{0,1,2,4,5,6,7,8,9,10,0}){
+                s.lastProbe=0;
+                if(!s.roundStep(io.frame,true)||s.awaitPanel!=expected){
+                    fprintf(stderr,"RC202: expected=%d selected=%d\n",expected,s.awaitPanel);
+                    return 20206;
+                }
+                io.frame=damaged;
+                s.tick();
+                if(!s.upgradeTicket||s.upgradeTicket->index!=expected||io.clicks.back()!=P(253,127))return 20207;
+                if(s.roundStep(io.frame,true))return 20208;
+                s.tick();
+                if(s.upgrades||s.upgradeTicket)return 20209;
+                io.frame=ground;s.closing=false;s.panelIndex=-1;s.lastProbe=0;
+                if(s.roundStep(io.frame,true))return 20210;
+                s.units[expected].next=0;
+            }
+            if(std::count(io.clicks.begin(),io.clicks.end(),P(253,127))!=11)return 20211;
+            s.reset();
+            if(s.upgradeCursor||s.yieldToBuild||s.roundTarget(now())!=-1)return 20212;
+        }
+        fprintf(stderr,"RC202: missing balance and price at 3 sizes, blank veto, 11-unit rotation incl MAX, no false receipts, story and Endless OK\n");
+    }
+    for(auto key:{"WP_RC202_PANEL","WP_RC202_SINGLE","WP_RC202_LONG"}){
+        auto path=qEnvironmentVariable(key);
+        if(path.isEmpty())continue;
+        QImage image=QImage(path).convertToFormat(QImage::Format_ARGB32);
+        if(image.isNull())return 20214;
+        Mat input(image.height(),image.width(),CV_8UC4,image.bits());
+        int oldClicks=0,newClicks=0;
+        for(int w:{0,800,960,1280,1366,1920,2560}){
+            Mat frame;
+            if(w)cv::resize(input,frame,{w,cvRound(w*9./16)});
+            else frame=input;
+            auto original=panel(frame);
+            auto buy=panelPoint(frame,original,{253,127}),dismiss=panelPoint(frame,original,{308,53});
+            if(dist(buy,P(253,127))>2||dist(buy,dismiss)<30)return 20220;
+            if(!original.open||original.maximum||!upgradeSurface(frame,original))return 20215;
+            for(bool force:{false,true}){
+                Replay ui;ui.frame=frame;
+                Session s(ui,two,[](int,const string&){},nullptr,{});
+                s.playing=true;s.job.opt.forceAll=force;
+                s.units.emplace_back(P{156,83},137);
+                s.upgrade(0,ui.frame);
+                int hits=std::count(ui.clicks.begin(),ui.clicks.end(),buy);
+                fprintf(stderr,"RC202: %s %dx%d force=%d hits=%d price=%d cash=%d\n",
+                    key,frame.cols,frame.rows,int(force),hits,original.price,balance(frame));
+                if(s.upgrades||hits>1||std::any_of(ui.clicks.begin(),ui.clicks.end(),
+                    [&](P p){return p!=buy&&p!=dismiss;}))return 20216;
+                if(force){
+                    if(hits!=1)return 20217;
+                    newClicks+=hits;
+                }else oldClicks+=hits;
+            }
+            if(!w){
+                Replay loose;loose.frame=frame;
+                Session x(loose,two,[](int,const string&){},nullptr,{});
+                x.job.opt.forceAll=x.playing=x.shared=x.crowded=true;
+                x.tick();
+                if(!x.upgradeTicket||x.upgradeTicket->index!=-1||loose.clicks!=vector<P>{buy}){
+                    fprintf(stderr,"RC202: %s unassigned panel failed\n",key);return 20221;
+                }
+                x.tick();
+                if(x.upgrades||x.upgradeTicket||!x.units.empty())return 20222;
+            }
+            // The panel disappeared immediately before the input.
+            Replay moved;moved.frame=frame;
+            moved.onAim=[&](P point){if(point==buy)moved.frame=raw(data/"fullring.raw");};
+            Session skip(moved,one,[](int,const string&){},nullptr,{});
+            skip.playing=skip.job.opt.forceAll=true;
+            skip.units.emplace_back(P{156,83},137);
+            skip.upgrade(0,moved.frame);
+            if(!moved.clicks.empty()||skip.upgrades||skip.upgradeTicket)return 20218;
+        }
+        fprintf(stderr,"RC202: panel old=%d force=%d, disappeared panel veto x7 OK\n",oldClicks,newClicks);
+    }
     if(auto dir=qEnvironmentVariable("WP_RC16_PANELS");!dir.isEmpty()){
         QImage crop=QImage(qEnvironmentVariable("WP_RC15_MAX")).convertToFormat(QImage::Format_ARGB32);
         if(crop.width()<194||crop.height()<663)return 1601;
@@ -879,6 +1007,16 @@ int testSessions(const std::filesystem::path& data){
             Mat source(img.height(),img.width(),CV_8UC4,img.bits());
             Replay ui;cv::resize(source,ui.frame,{800,600});
             auto p=panel(ui.frame);
+            {
+                Replay forced;forced.frame=ui.frame;
+                Session cycle(forced,one,[](int,const string&){},nullptr,{});
+                cycle.job.opt.forceAll=true;cycle.shared=cycle.crowded=cycle.playing=true;
+                cycle.units.emplace_back(P{100,91},114);
+                cycle.upgrade(0,forced.frame);
+                if(!cycle.upgradeTicket||forced.clicks!=vector<P>{p.buy}){
+                    fprintf(stderr,"RC202: missing compact press %s\n",id);return 20213;
+                }
+            }
             if(!compactOffer(ui.frame,p)){fprintf(stderr,"RC16: invalid offer %s\n",id);return 1603;}
             int cash=balance(ui.frame);
             Session s(ui,one,[](int,const string&){},nullptr,{});
@@ -928,7 +1066,7 @@ int testSessions(const std::filesystem::path& data){
                 else cv::resize(label,box,box.size(),0,0,cv::INTER_AREA);
                 Replay deny;cv::resize(blocked,deny.frame,{800,600});
                 auto shown=panel(deny.frame);
-                if(compactOffer(deny.frame,shown))return 1607;
+                if(compactOffer(deny.frame,shown)||upgradeSurface(deny.frame,shown))return 1607;
                 Session check(deny,one,[](int,const string&){},nullptr,{});
                 check.shared=check.crowded=check.playing=true;
                 check.units.emplace_back(P{100,91},114);
@@ -997,7 +1135,7 @@ int testSessions(const std::filesystem::path& data){
             auto rect=viewport(frame,244./320,121./180,18./320,12./180);
             cv::resize(label,frame(rect),rect.size(),0,0,cv::INTER_AREA);
             auto info=panel(frame);
-            if(!info.open||!info.maximum||info.offer||info.price>0)return 1512;
+            if(!info.open||!info.maximum||info.offer||info.price>0||upgradeSurface(frame,info))return 1512;
         }
         Replay ui;
         ui.frame=source.clone();
@@ -1014,6 +1152,21 @@ int testSessions(const std::filesystem::path& data){
            ui.clicks!=vector<P>{P(308,53)})return 1513;
         ui.clicks.clear();ui.frame=source;s.upgrade(0,ui.frame);
         if(ui.clicks!=vector<P>{P(308,53)}||s.upgrades)return 1514;
+        for(int transition:{0,1,2}){
+            Replay ui2;ui2.frame=transition==0?clean:source;
+            Session check(ui2,one,[](int,const string&){},nullptr,{});
+            check.job.opt.forceAll=check.playing=true;
+            check.units.emplace_back(P{101,93},114);
+            ui2.onAim=[&](P q){if(q==P(253,127)&&transition==1)ui2.frame=clean;};
+            ui2.action=[&](P q){
+                if(q==P(253,127)&&transition==2)ui2.frame=clean;
+                if(q==P(308,53))ui2.frame=raw(data/"fullring.raw");
+            };
+            check.upgrade(0,ui2.frame);
+            if(std::count(ui2.clicks.begin(),ui2.clicks.end(),P(253,127))!=(transition==2)||
+               check.upgrades!=(transition==2)||check.units[0].maximum!=(transition!=1))return 20219;
+        }
+        fprintf(stderr,"RC202: MAX before hover, on hover and after purchase OK\n");
         fprintf(stderr,"RC15: pointer over MAX, six scales, off-hover reread, close only, peer still eligible OK\n");
     }
     {

@@ -2,7 +2,7 @@ from pathlib import Path
 import subprocess as sp, shutil, os, re, sys, concurrent.futures
 root=Path(__file__).resolve().parent
 os.chdir(root)
-obj,out,sdk=[root.parent/f for f in ('wpobj50201','wpbuild50201','wpdeps')]
+obj,out,sdk=[root.parent/f for f in ('wpobj50202','wpbuild50202','wpdeps')]
 lib=sdk/'ucrt64'
 for folder in [obj,out,out/'platforms']:folder.mkdir(exist_ok=True,parents=True)
 qt=lib/'include/qt6'

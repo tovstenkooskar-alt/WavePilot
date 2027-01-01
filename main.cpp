@@ -7,6 +7,8 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDir>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -216,6 +218,8 @@ struct App:QWidget{
     QCheckBox* rejoin=new QCheckBox("Автовход из Home");
     QCheckBox* transit=new QCheckBox("Лобби и 277");
     QCheckBox* fieldMode=new QCheckBox("Модель поля");
+    QCheckBox* forceAll=new QCheckBox("Качать всех");
+    QPushButton* openLogs=new QPushButton("Логи");
     QCheckBox* learn=new QCheckBox("Обучение");
     QPushButton* modelButton=new QPushButton("Модель ONNX…");
     QCheckBox* win=new QCheckBox("После победы");
@@ -508,7 +512,7 @@ struct App:QWidget{
         shortcutDown=chord;f7Down=f7;
     }
     App(bool verify):verify(verify){
-        setWindowTitle("WavePilot 5.0 RC 20.1");
+        setWindowTitle("WavePilot 5.0 RC 20.2");
         setWindowIcon(QIcon(local("compat/wave.ico")));
         setMinimumSize(866,575);resize(975,655);
         setStyleSheet(R"(
@@ -534,7 +538,7 @@ struct App:QWidget{
         auto layout=new QVBoxLayout(this);layout->setContentsMargins(23,18,23,20);layout->setSpacing(13);
         auto row=[&](){auto r=new QHBoxLayout;layout->addLayout(r);r->setSpacing(12);return r;};
         auto label=[](QString text,const char* key="muted"){auto l=new QLabel(text);l->setObjectName(key);return l;};
-        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 20.1","version"));
+        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 20.2","version"));
         top->addStretch();
         auto small=new QPushButton("Мини-HUD   Ctrl+Alt+W");
         recoveryBox->setToolTip("Перезапуск при отключении или закрытии через Roblox Account Manager. Привязка логинов при F7.");
@@ -548,7 +552,7 @@ struct App:QWidget{
         hud.setStyleSheet("QWidget{background:#101a29;color:#e3edf7;font:10pt 'Segoe UI';}QLabel#flag{color:#6ce4bd;font-weight:600;}");
         auto wrap=new QVBoxLayout(&hud);wrap->setContentsMargins(14,8,14,9);wrap->setSpacing(3);
         auto line=new QHBoxLayout;
-        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 20.1"));line->addStretch();
+        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 20.2"));line->addStretch();
         hudState->setObjectName("flag");line->addWidget(hudState);wrap->addLayout(line);
         hudText->setWordWrap(true);wrap->addWidget(hudText,1);
         auto keys=new QLabel("F7  пуск      End  стоп      Ctrl+Alt+W  окно");
@@ -591,6 +595,16 @@ struct App:QWidget{
             c->setChecked(settings.value(c->text(),true).toBool());repeat->addWidget(c);
         }
         repeat->addStretch();
+        forceAll->setChecked(settings.value("forceAll202",true).toBool());
+        forceAll->setToolTip("Обходить установленных юнитов по кругу. При подтверждённой зелёной кнопке пробовать улучшение независимо от цены и баланса. Пропускать MAX.");
+        repeat->addWidget(forceAll);
+        openLogs->setToolTip("Открыть папку с last-run.log и архивом runs после остановки");
+        repeat->addWidget(openLogs);
+        connect(openLogs,&QPushButton::clicked,this,[this]{
+            if(running)return;
+            if(!QDir().mkpath(home())||!QDesktopServices::openUrl(QUrl::fromLocalFile(home())))
+                message("Папка журналов · "+QDir::toNativeSeparators(home()));
+        });
         auto config=row();config->addWidget(label("Пауза между проверками"));
         delay->setRange(60,2000);delay->setSingleStep(40);delay->setValue(settings.value("pause",120).toInt());delay->setSuffix(" мс");
         config->addWidget(delay);config->addStretch();
@@ -782,7 +796,7 @@ struct App:QWidget{
     }
     void controls(bool on){
         batch->setEnabled(!on);routesButton->setEnabled(!on);teachButton->setEnabled(!on);recoveryBox->setEnabled(!on);running=on;hudState->setText(on?"Автопроход":"Остановлено");
-        for(QWidget* button:vector<QWidget*>{table,arrange,refresh,selectAllClients,transit,rejoin,win,lose,camera,titles,timeout,delay,tile,diagnostics,learn,fieldMode,runButton,legacy,modelButton})button->setEnabled(!on);
+        for(QWidget* button:vector<QWidget*>{table,arrange,refresh,selectAllClients,transit,rejoin,win,lose,camera,titles,timeout,delay,tile,diagnostics,learn,fieldMode,forceAll,openLogs,runButton,legacy,modelButton})button->setEnabled(!on);
         privateServer->setEnabled(!on&&transit->isChecked()&&rejoin->isChecked());
         haltButton->setEnabled(on);state->setText(on?"Автопроход работает":"Остановлено");
     }
@@ -795,6 +809,7 @@ struct App:QWidget{
             settings.setValue("mode"+QString::number(i),name);
             if(table->item(i,0)->checkState()!=Qt::Checked)continue;
             Options o;
+            o.forceAll=forceAll->isChecked();
             o.transit=transit->isChecked();o.diagnostics=diagnostics->isChecked();o.field=fieldMode->isChecked();o.learn=learn->isChecked();o.infinite=name=="Endless";o.slot=i+1;o.delay=delay->value();o.turn=camera->isChecked();o.titles=titles->isChecked();
             if(name.contains('.')){o.world=name.left(1).toInt();o.level=name.right(1).toInt();}
             configureEntry(o,rejoin->isChecked(),privateServer->isChecked());
@@ -807,6 +822,7 @@ struct App:QWidget{
         settings.setValue("transit",transit->isChecked());
         settings.setValue("rejoin",rejoin->isChecked());
         settings.setValue("autoTile",tile->isChecked());settings.setValue("diagnostics",diagnostics->isChecked());
+        settings.setValue("forceAll202",forceAll->isChecked());
         settings.setValue("field470",fieldMode->isChecked());settings.setValue("learnSites",learn->isChecked());settings.setValue("pause",delay->value());settings.sync();
         auto owner=uintptr_t(winId());
         if(mini&&!layoutOnly){
@@ -856,11 +872,12 @@ struct App:QWidget{
         if(layoutOnly){CloseHandle(lock);message("Сетка готова · автопроход не запущен");return;}
         QDir().mkpath(home());
         bool logging=verify||logs.start(home());
-        if(!verify)RunLogs::state(home(),QString("RC 20.1 · запуск · окон %1").arg(jobs.size()));
+        if(!verify)RunLogs::state(home(),QString("RC 20.2 · запуск · окон %1").arg(jobs.size()));
         controls(true);stop=false;
         if(!logging)message("Не удалось создать журнал запуска · проверьте доступ к папке данных");
-        message(QString("WavePilot 5.0 RC 20.1 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
+        message(QString("WavePilot 5.0 RC 20.2 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
         message("Папка данных · "+QDir::toNativeSeparators(home()));
+        message(jobs.front().opt.forceAll?"Качать всех · включено · цена и баланс не ограничивают попытку":"Качать всех · выключено");
         for(const auto& j:jobs){
             const auto& o=j.opt;
             QString mode=o.infinite?"Endless":o.world?QString("%1.%2").arg(o.world).arg(o.level):"Открытый уровень";
@@ -941,7 +958,7 @@ struct App:QWidget{
                       (stop&&!QFileInfo::exists(root+"/switch-"+QString::number(QCoreApplication::applicationPid()))))){
                 QFile halt(root+"/PAUSE");if(!halt.open(QIODevice::WriteOnly))RunLogs::state(root,"Не удалось сохранить PAUSE");
             }
-            if(!verify)RunLogs::state(root,"RC 20.1 · завершение · "+result);
+            if(!verify)RunLogs::state(root,"RC 20.2 · завершение · "+result);
             CloseHandle(lock);
             QMetaObject::invokeMethod(this,[this,result,launching,tucked]{message(result);controls(false);if(launching)scan();if(tucked&&isMinimized())showNormal();},Qt::QueuedConnection);
         });
@@ -957,7 +974,7 @@ int main(int argc,char** argv){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     cv::setNumThreads(1);
     QApplication app(argc,argv);
-    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 20.1");
+    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 20.2");
     auto args=app.arguments();
     if(args.contains("--ram-check"))return ram::checkIdentities();
     bool preflight=args.contains("--six-check");
@@ -968,14 +985,14 @@ int main(int argc,char** argv){
             QString reason=instance.error==ERROR_ALREADY_EXISTS?
                 QString("WavePilot уже запущен. Переключитесь в его окно через Alt+Tab."):
                 QString("Не удалось проверить запуск WavePilot. Код Windows %1.").arg(instance.error);
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 20.1",reason);
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 20.2",reason);
             return 0;
         }
         PreviousApp other;
         EnumWindows(findPreviousApp,reinterpret_cast<LPARAM>(&other));
         if(other.pid){
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 20.1",
-                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 20.1.").arg(other.title).arg(other.pid));
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 20.2",
+                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 20.2.").arg(other.title).arg(other.pid));
             return 0;
         }
     }else if(!icons::grid(240,240,40,40,34)||icons::grid(240,240,40,40,37)||icons::grid(0,0,0,0,0)||!gridSelfTest()||!verifyInstance()||!RunLogs::check()||!ram::test())return 99;

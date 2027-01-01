@@ -638,6 +638,7 @@ static Panel readPanel(const Mat& f){
     p.maximum=maxLabel(f(viewport(f,244./320,121./180,18./320,12./180)));
     if(p.maximum)return p;
     if(!bar(244,119,18,1)||!bar(244,135,18,1))return p;
+    p.upgradeRim=true;
     auto region=f(viewport(f,244./320,121./180,18./320,12./180));
     // The price is smaller and dimmer than the button border. Recover antialiased strokes.
     for(int pass=0;pass<3;++pass){
@@ -769,6 +770,7 @@ static Panel docked(const Mat& f){
             side+=hit;
         }
         if(!bar(24,13,1)||rim<17||side<28)return p;
+        p.upgradeRim=true;
         auto ink=mask(m(Rect(left+25,y+18,54,36)),[](B c){return c[1]>72&&c[1]>std::max(c[0],c[2])+39;});
         p.maximum=maxLabel(m(Rect(left+25,y+18,54,36)))||compactMax(ink);
         if(p.maximum)return p;
@@ -856,6 +858,28 @@ static Panel docked(const Mat& f){
 }
 // On a docked card the currency sign occupies its own row. Never guess
 // a numeric value here. The blue and red neighbours are checked by docked().
+// Both panel readers require the white stats divider and the blue and red
+// neighbours. Check the green button independently of numeral segmentation.
+bool upgradeSurface(const Mat& frame,const Panel& p){
+    if(frame.empty()||!p.open||p.maximum||!p.upgradeRim||p.name.empty()||
+       cv::countNonZero(p.name)<12||p.stamp.empty())return false;
+    Mat region;
+    if(p.buy.x){
+        if(!p.dismiss.x||p.buy.y<120||p.buy.y>143||
+           (p.buy.x!=17&&p.buy.x!=252&&p.buy.x!=255))return false;
+        region=scaled(frame,960,540)(Rect(3*p.buy.x-26,3*p.buy.y-17,54,36));
+    }else{
+        Mat area=panelArea(frame,p);
+        region=area(viewport(area,244./320,121./180,18./320,12./180));
+    }
+    if(region.empty()||maxLabel(region))return false;
+    auto ink=mask(region,[](B c){return c[1]>66&&c[1]>std::max(c[0],c[2])+32;});
+    if(p.buy.x&&compactMax(ink))return false;
+    // Ignore border bleed. Even fused or partly clipped digits have ink.
+    auto inner=ink(viewport(ink,.07,.12,.86,.76));
+    int n=cv::countNonZero(inner);
+    return n>=std::max(5,int(inner.total()/100))&&n<int(inner.total()*.85);
+}
 bool compactOffer(const Mat& frame,const Panel& p){
     if(frame.empty()||!p.open||!p.offer||p.maximum||p.name.empty()||
        cv::countNonZero(p.name)<12||!p.dismiss.x||p.buy.y<120||p.buy.y>143||
@@ -940,7 +964,7 @@ Panel panel(const Mat& f){
     int h=cvRound(f.cols*9./16);
     if(f.rows>h+3){
         auto side=docked(f);
-        if(side.open&&(side.offer||side.maximum))return side;
+        if(side.open&&(side.offer||side.maximum||side.upgradeRim))return side;
         // Locate the blue targeting border and red sell border together.
         // On tall clients the HUD remains proportional to the client width.
         int gap=f.rows-h;
