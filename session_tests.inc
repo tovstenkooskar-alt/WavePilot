@@ -227,6 +227,55 @@ int testSessions(const std::filesystem::path& data){
     window.points.push_back({1,1,100});
     for(int t:{14,15,51,52})window.observe(t<20?80:60,t);
     if(window.points[0].earlyHp!=80||window.points[0].lateHp!=60)return 197;
+    {
+        // RC17 no. 6, 13:56–13:59. An oscillating x used to keep reducing
+        // flat as often as it increased. No new width or depth was gained.
+        std::array<lobby::Walker,6> hall;
+        Mat m(300,400,CV_8UC4,cv::Scalar(40,40,40,255));
+        const string view(280,'B');
+        int released=0;
+        for(int i=0;i<9;i++){
+            int x=i%2?150:174;
+            auto& lane=hall[5];lane.zone=lobby::room;
+            auto action=lane.follow({lobby::room,x,{},0,i%2?38:44,0,lobby::entrance,126},view,m);
+            if(lane.guide.lock.x<0){
+                if(i!=8||!(action.mask&4)||!lane.guide.cool||!lane.finish.empty())return 2801;
+                ++released;
+            }
+            // Same alignment noise, but each visit really advances.
+            auto& clear=hall[0];clear.zone=lobby::room;
+            clear.follow({lobby::room,x,{},0,32+6*i,0,lobby::entrance,126+i*4},view,m);
+            if(clear.guide.lock.x<0||clear.guide.stalledVisits)return 2802;
+        }
+        if(released!=1||hall[1].guide.lock.x>=0||hall[0].guide.cool)return 2803;
+        auto& gate=hall[2];gate.zone=lobby::plaza;
+        lobby::Landmark doorway{lobby::holiday,222,{},0,112};
+        for(int i=0;i<3;i++){
+            if(!gate.lockDoor(doorway,view,90+i)||gate.doorStep(doorway).mask!=(i==2?9:8))return 2804;
+        }
+        doorway.x=178;if(gate.doorStep(doorway).mask!=3)return 2805;
+        doorway.width=48;if(gate.doorStep(doorway).mask!=2)return 2806;
+        doorway.cue=lobby::wrongPad;if(gate.lockDoor(doorway,view,96))return 2807;
+        Session s(io,two,[](int,const string&){},nullptr,{});
+        s.playing=s.crowded=true;
+        Plan entry;entry.gates.push_back({{90,80},{95,90},false,1.f});
+        s.scoutSteps=1;if(s.continueOpeningScan(entry,.19))return 2808;
+        s.scoutSteps=2;
+        if(!s.continueOpeningScan(entry,.19)||s.continueOpeningScan(entry,.40))return 2809;
+        s.urgent=[](){return true;};if(s.continueOpeningScan(entry,.1))return 2810;
+        s.urgent=[](){return false;};s.history.wave=3;if(s.continueOpeningScan(entry,.1))return 2811;
+        s.history.wave=1;s.job.opt.infinite=false;if(s.continueOpeningScan(entry,.1))return 2812;
+        s.job.opt.infinite=true;entry.gates[0].exit=true;if(s.continueOpeningScan(entry,.1))return 2813;
+        entry.gates[0].exit=false;s.slots[101].made=1;if(s.continueOpeningScan(entry,.1))return 2814;
+        if(s.confirmLobbyReturn(100)||s.confirmLobbyReturn(100.2)||!s.confirmLobbyReturn(101)||
+           s.confirmLobbyReturn(130))return 2815;
+        s.openingLog.cards=2;s.openingLog.locked=1;
+        if(s.openingLog.summary().find("место не подтверждено")==string::npos)return 2816;
+        s.reset();
+        if(s.lobbyCandidate||s.openingLog.cards||s.openingLog.locked||s.deployedCount()||
+           s.openingLog.summary().find("дорога не подтверждены")==string::npos)return 2817;
+        fprintf(stderr,"RC18: six isolated routes, stalled vs advancing arch, wide vs narrow door, bounded scan, reset OK\n");
+    }
     if(data.empty())return 0;
     {
         Session a(io,one,[](int,const string&){},nullptr,{}),b(io,two,[](int,const string&){},nullptr,{});
@@ -582,6 +631,41 @@ int testSessions(const std::filesystem::path& data){
             for(int i=1;i<=6;i++)if(!q.taps[i])return 372;
         }
     }
+    {
+        struct Glitch:VoteQueue{
+            int checks=0,activated=0;
+            mutable std::atomic<int> seen=0;
+            void checkFocus()override{
+                if(++checks==1)throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+            }
+            Mat snapshot(const Window& w)const override{
+                if(w.id==1&&++seen==1)throw std::runtime_error("test capture");
+                return {};
+            }
+            void activate(const Window& w,bool)override{
+                if(++activated==1)throw cv::Exception(cv::Error::StsError,"test","activate","test",0);
+                if(activated>10)throw Lost("Too many retries");
+                if(activated==2){
+                    auto until=now()+2;
+                    while(seen<2&&now()<until)std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                active=w.id;
+            }
+            void wait(int n)override{std::this_thread::sleep_for(std::chrono::milliseconds(n));}
+        } q;
+        q.menu=raw(data/"exit.raw");q.count=6;
+        vector<Job> jobs;
+        for(int i=1;i<=6;++i){Job j=two;j.window.id=i;j.opt.slot=i;jobs.push_back(j);}
+        run(q,jobs,q.stop,[](int,const string&){},{});
+        if(q.seen<2||q.votes.size()!=6||q.activated!=7)return 1610;
+        struct End:VoteQueue{
+            int n=0;
+            void checkFocus()override{++n;throw Stopped{};}
+        } halt;
+        try{run(halt,jobs,halt.stop,[](int,const string&){},{});return 1611;}
+        catch(const Stopped&){if(halt.n!=1||!halt.votes.empty())return 1612;}
+        fprintf(stderr,"RC16: background capture, first activation and transient dispatcher fault recovered, six unique votes, End respected\n");
+    }
     // Interrupt a click, then present the result screen. Replaying a vote
     // from the old frame would click the wrong target.
     for(int n:{1,6}){
@@ -777,6 +861,78 @@ int testSessions(const std::filesystem::path& data){
         void wait(int)override{}
         string backend()override{return "replay";}
     } replay;
+    if(auto dir=qEnvironmentVariable("WP_RC16_PANELS");!dir.isEmpty()){
+        QImage crop=QImage(qEnvironmentVariable("WP_RC15_MAX")).convertToFormat(QImage::Format_ARGB32);
+        if(crop.width()<194||crop.height()<663)return 1601;
+        Mat label=Mat(crop.height(),crop.width(),CV_8UC4,crop.bits())(Rect(78,587,116,76));
+        int trials=0,priced=0;
+        for(auto id:{"1-2","1-11","1-6","2-6","3-4","5-3","5-7","5-8","6-1","6-3","6-7"}){
+            auto img=QImage(dir+"/window-"+id+".png").convertToFormat(QImage::Format_ARGB32);
+            if(img.size()!=QSize(960,540))return 1602;
+            Mat source(img.height(),img.width(),CV_8UC4,img.bits());
+            Replay ui;cv::resize(source,ui.frame,{800,600});
+            auto p=panel(ui.frame);
+            if(!compactOffer(ui.frame,p)){fprintf(stderr,"RC16: invalid offer %s\n",id);return 1603;}
+            int cash=balance(ui.frame);
+            Session s(ui,one,[](int,const string&){},nullptr,{});
+            s.playing=s.shared=s.crowded=true;
+            s.units.emplace_back(P{100,91},114);
+            s.units.emplace_back(P{145,95},137);
+            s.upgrade(0,ui.frame);
+            if(!s.upgradeTicket||ui.clicks!=vector<P>{p.buy}||s.upgrades){
+                fprintf(stderr,"RC16: failed press %s cash=%d price=%d board=%d attempts=%zu\n",id,cash,p.price,int(board(ui.frame)),ui.clicks.size());
+                return 1604;
+            }
+            if(p.price<=0){
+                ++trials;
+                if(s.upgradeTicket->cost>0||s.units[0].trialCash!=cash)return 1605;
+                s.upgradeTicket.reset();
+                s.verifyUpgrade(0,p,cash,p.price,ui.frame);
+                if(s.upgrades||!s.units[0].waiting(cash,now())||s.units[0].waiting(cash+1,now())||
+                   s.upgradeTarget(cash)!=1||s.units[0].failedVisits!=1||
+                   std::count(ui.clicks.begin(),ui.clicks.end(),p.buy)!=1)return 1606;
+                s.afterPurchase(cash-200);
+                if(s.units[0].waiting(cash-100,now())||!s.units[0].waiting(cash-200,now()))return 1613;
+                for(int simulated:{1,2,3}){
+                    // Test the receipt separately. One change alone must not count.
+                    Replay proof;proof.frame=ui.frame;
+                    Session verify(proof,one,[](int,const string&){},nullptr,{});
+                    verify.shared=verify.crowded=verify.playing=true;
+                    verify.units.emplace_back(P{100,91},114);
+                    verify.units[0].title=p.name.clone();
+                    Panel base=p;base.stamp=p.stamp.clone();
+                    if(simulated&1)cv::bitwise_not(base.stamp(Rect(8,62,20,20)),base.stamp(Rect(8,62,20,20)));
+                    verify.verifyUpgrade(0,base,cash+((simulated&2)?16000:0),-1,ui.frame);
+                    if(verify.upgrades!=(simulated==3))return 1614;
+                }
+                Replay poor;poor.frame=ui.frame;
+                Session skip(poor,one,[](int,const string&){},nullptr,{});
+                skip.shared=skip.crowded=skip.playing=true;
+                skip.units.emplace_back(P{100,91},114);
+                skip.units[0].price=cash+1;skip.units[0].priceUntil=now()+10;
+                skip.upgrade(0,poor.frame);
+                if(skip.upgradeTicket||skip.units[0].failedVisits||
+                   std::count(poor.clicks.begin(),poor.clicks.end(),p.buy))return 1615;
+            }else ++priced;
+            for(int blank:{0,1}){
+                Mat blocked=source.clone();
+                auto box=blocked(Rect(3*p.buy.x-26,3*p.buy.y-17,54,36));
+                if(blank)box.setTo(cv::Scalar::all(0));
+                else cv::resize(label,box,box.size(),0,0,cv::INTER_AREA);
+                Replay deny;cv::resize(blocked,deny.frame,{800,600});
+                auto shown=panel(deny.frame);
+                if(compactOffer(deny.frame,shown))return 1607;
+                Session check(deny,one,[](int,const string&){},nullptr,{});
+                check.shared=check.crowded=check.playing=true;
+                check.units.emplace_back(P{100,91},114);
+                check.upgrade(0,deny.frame);
+                if(check.upgradeTicket||check.upgrades||check.units[0].failedVisits||
+                   std::any_of(deny.clicks.begin(),deny.clicks.end(),[&](P v){return v!=p.dismiss;}))return 1608;
+            }
+        }
+        if(!trials||!priced)return 1609;
+        fprintf(stderr,"RC16: docked panels at 800x600, %d trials, %d readable, 22 MAX/blank controls, income, quotes, receipts and rotation OK\n",trials,priced);
+    }
     {
         Replay ui;
         Session s(ui,one,[](int,const string&){},nullptr,{});
@@ -881,6 +1037,101 @@ int testSessions(const std::filesystem::path& data){
         if(im.isNull())return {};
         return Mat(im.height(),im.width(),CV_8UC4,im.bits()).clone();
     };
+    if(auto dir=qEnvironmentVariable("WP_RC20_LOBBY");!dir.isEmpty()){
+        for(auto size:{cv::Size(800,600),cv::Size(960,540),cv::Size(1280,720),cv::Size(1920,1080)}){
+            auto shot=[&](QString id){
+                Mat src=rc9Frame(dir+"/window-"+id+".png"),dst;
+                if(src.empty())throw Lost("RC20 sample missing");
+                cv::resize(src,dst,size);return lobby::normalize(dst);
+            };
+            auto queue=shot("1-3"),open=shot("1-0"),side=shot("5-1");
+            lobby::Walker lane;lane.zone=lobby::snow;lane.exitStep=3;lane.wrongSeries=2;
+            auto mixed=lane.clearPad(queue,open);
+            int a=lobby::WinterView::openLane(open),b=lobby::WinterView::openLane(side);
+            auto clear=lane.clearPad(open,open);
+            fprintf(stderr,"RC20: %dx%d clear lane %d, side %d, mixed %d, move %d\n",size.width,size.height,a,b,mixed.mask,clear.mask);
+            if(mixed.mask||!a||!b||!(clear.mask&16)||(clear.mask&4)||lane.exitStep)return 2920;
+            lane.exitStep=3;lane.zone=lobby::room;
+            if(lane.clearPad(open,open).mask)return 2921;
+            lane.zone=lobby::snow;lane.loading=true;
+            if(lane.clearPad(open,open).mask)return 2922;
+        }
+    }
+    if(auto dir=qEnvironmentVariable("WP_RC18_LOBBY");!dir.isEmpty()){
+        // Offline observations only. Never persist screenshots or connect a client.
+        struct Walk18:Replay{
+            vector<int> moves;
+            void walk(int mask,int ms)override{
+                if(ms<20||ms>320)throw Lost("RC18 duration");
+                moves.push_back(mask);
+            }
+        };
+        auto field=rc9Frame(qEnvironmentVariable("WP_RC2_FIXTURES")+"/playing.png");
+        if(field.empty())return 2820;
+        for(auto size:{cv::Size(800,600),cv::Size(960,540),cv::Size(1280,720),cv::Size(1920,1080)}){
+            Mat samples[4];
+            for(int i=0;i<4;i++){
+                auto shot=rc9Frame(dir+QString("/window-6-%1.png").arg(i));
+                if(shot.empty())return 2821;
+                cv::resize(shot,samples[i],size);
+            }
+            auto snow=lobby::normalize(samples[0]),room=lobby::normalize(samples[1]);
+            auto plaza=lobby::normalize(samples[2]),blocked=lobby::normalize(samples[3]);
+            if(lobby::floorZone(snow)!=lobby::snow||lobby::floorZone(room)!=lobby::room||
+               lobby::floorZone(plaza)!=lobby::plaza||lobby::floorZone(blocked)!=lobby::room)return 2822;
+            lobby::Walker outdoors;outdoors.zone=lobby::snow;
+            auto at=outdoors.local(snow,lobby::describe(snow));
+            auto v=lobby::WinterView::see(snow,snow,at,lobby::winterSign(snow),false);
+            auto steer=outdoors.winter.steer(v,lobby::describe(snow),10,0,false,{1,175,"teacher"});
+            if(!v.blue||!steer.mask||(steer.mask&1)||outdoors.winter.locked())return 2823;
+            auto inside=lobby::WinterView::see(room,room,{}, {},false);
+            if(inside.clear)return 2824;
+            int releases=0;
+            lobby::Walker stuck;stuck.zone=lobby::room;
+            for(int i=0;i<12;i++){
+                auto desc=lobby::describe(blocked);
+                auto target=stuck.local(blocked,desc);
+                if(!target.foot)return 2825;
+                auto action=stuck.planStep(target,desc,blocked,true);
+                if(stuck.guide.lock.x<0){if(!(action.mask&4))return 2826;++releases;break;}
+            }
+            if(releases!=1)return 2827;
+            // Keep the genuine match bar, balance and cards. Add just enough
+            // sidebar colour to reproduce RC17's ambiguous lobby classifier.
+            Mat match;cv::resize(field,match,size);
+            auto paint=[&](int x,int y,cv::Scalar c){
+                match(Rect(x*size.width/400,y*size.height/300,14*size.width/400,12*size.height/300)).setTo(c);
+            };
+            paint(8,80,{15,190,230,255});paint(8,104,{15,198,17,255});
+            paint(8,128,{195,45,22,255});paint(368,138,{25,190,230,255});paint(286,10,{5,216,10,255});
+            if(!lobby::hud(lobby::normalize(match))||!board(match)||healthPercent(match)<80)return 2828;
+            for(bool endless:{true,false}){
+                Walk18 sim;Job j=two;j.opt.transit=true;j.opt.infinite=endless;j.opt.world=endless?0:1;
+                string result;
+                Session s(sim,j,[&](int,const string& msg){if(msg.starts_with("Итог матча"))result=msg;},nullptr,{});
+                s.playing=true;s.history.wave=29;s.slots[114].made=3;s.upgrades=8;s.started=now()-300;
+                auto intact=[&]{return s.playing&&!s.route.active&&s.upgrades==8&&s.deployedCount()==3&&
+                    s.history.wave==29&&sim.moves.empty()&&sim.clicks.empty();};
+                sim.frame=match;
+                if(s.travel(match)||!intact())return 2829;
+                sim.frame=samples[1];
+                if(!s.travel(sim.frame)||!s.lobbyCandidate||!intact())return 2830;
+                s.lobbyCandidate-=2;sim.frame=match;
+                if(!s.travel(samples[1])||s.lobbyCandidate||!intact())return 2831;
+                s.history.wave=30;s.observeEnd({Outcome::loss,{}});
+                if(result.find("постановок 3 · волна 30 · улучшений 8")==string::npos)return 2832;
+                if(endless){
+                    s.reset();s.playing=true;s.upgrades=8;s.slots[114].made=3;
+                    sim.frame=samples[1];
+                    if(!s.travel(sim.frame)||!s.lobbyCandidate||s.route.active)return 2833;
+                    s.lobbyCandidate-=2;
+                    if(!s.travel(sim.frame)||!s.route.active||s.playing||s.deployedCount()||
+                       s.upgrades||s.lobbyCandidate||!sim.clicks.empty())return 2834;
+                }
+            }
+            fprintf(stderr,"RC18: %dx%d ordinary queues, blocked hall, mixed HUD, wave 29->30 counters 3/8, real lobby reset OK\n",size.width,size.height);
+        }
+    }
     {
         std::array<lobby::Walker,6> lanes;
         for(auto& n:lanes){n.zone=lobby::snow;n.lobbySince=1;}

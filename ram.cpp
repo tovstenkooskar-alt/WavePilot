@@ -136,6 +136,13 @@ static bool fromRetained(Identity& current,const JoinLog& anchor,Window w,const 
 static string connectionTrace(const QByteArray& data){
     auto start=data.lastIndexOf("Report game_join_loadtime:");
     auto lost=data.lastIndexOf("Lost connection to the game server");
+    const QByteArray marker="setting replicator disconnect reason to ";
+    auto pos=data.lastIndexOf(marker);
+    if(pos>start&&pos>lost){
+        auto code=data.mid(pos+marker.size(),3);
+        if(code=="264"||code=="277"||code=="278")
+            return " · журнал клиента · код отключения "+code.toStdString();
+    }
     if(lost>start)return " · клиент сообщил о потере связи с сервером";
     if(start>=0)return " · журнал содержит успешное подключение";
     return {};
@@ -178,12 +185,23 @@ static bool occupied(const std::map<DWORD,QString>& users,const QString& id){
     return std::any_of(users.begin(),users.end(),[&](const auto& item){return item.second==id;});
 }
 struct LaunchReply {DWORD status;bool confirmed;bool mismatched=false;DWORD error=0;qint64 since=0;};
-static LaunchReply launch(Request r,std::shared_ptr<std::atomic<bool>> cancel){
+static bool deferRepeat(const Pids& before,const Pids& live,const std::map<DWORD,QString>& known){
+    for(auto pid:live)if(!before.contains(pid)&&!known.contains(pid))return true;
+    return false;
+}
+static LaunchReply launch(Request r,std::shared_ptr<std::atomic<bool>> cancel,std::optional<Pids> original){
     // A profile may have been renamed, removed or rebound since the UI opened.
     auto roster=directory({r.pass,false,false,r.port});
     auto entry=roster.find(r.name.toLower());
     if(r.expectedId.isEmpty()||entry==roster.end()||entry->second!=r.expectedId)return {0,false,true};
-    if(occupied(activeIds(processes()),r.expectedId)||*cancel||(GetAsyncKeyState(VK_END)&0x8000))return {0,false,true};
+    auto live=processes();auto known=activeIds(live);
+    if(occupied(known,r.expectedId)||*cancel||(GetAsyncKeyState(VK_END)&0x8000))return {0,false,true};
+    if(original){
+        // A new player may already be starting but its log has no ID yet.
+        // Include hidden clients once, then block on visible unknowns.
+        for(auto w:enumerate())if(!known.contains(w.pid))return {0,false,true};
+        if(deferRepeat(*original,processes(),known))return {0,false,true};
+    }
     DWORD status=0,error=0;
     auto since=QDateTime::currentMSecsSinceEpoch();
     auto body=QString::fromUtf8(callRam(r,false,&status,false,&error));
@@ -274,10 +292,36 @@ struct Recovery {
     int seen=-1,matched=-1;
     double probeDue=0,lastSuccess=0;
     uintptr_t handle=0;
-    bool warned=false;
+    bool warned=false,recovering=false;
+    int retries=0;
+    double retryAt=0;
+    qint64 firstSentUtc=0;
+    double replyAt=0;
+    bool pendingResponse=false;
+    static bool retryTimeout(double elapsed,double afterReply,bool ambiguous,int beforeCount,int seen,int identified,bool stable){
+        // A slow LaunchAccount reply used to consume almost the whole
+        // observation period. Allow delayed clients to claim their slot.
+        return elapsed>=30&&afterReply>=(ambiguous?45.:15.)&&
+               firstTimeout(elapsed,beforeCount,seen,identified,stable);
+    }
+    static int backoff(int misses){
+        return misses==0?15:misses==1?30:misses==2?60:180;
+    }
     std::optional<Window> fail(string msg){
         log(slot,"RAM · "+msg);
         if(q->owner==slot){q->owner=0;q->next=now()+5;}
+        // An empty Window retires the session. A pending optional lets the
+        // engine continue polling this slot without blocking the other five.
+        if(recovering&&!request.expectedId.isEmpty()&&!*cancel){
+            int delay=backoff(retries);
+            retries=std::min(3,retries+1);
+            retryAt=now()+delay;
+            since=sent=stable=probeDue=0;
+            seen=matched=-1;warned=gridPrepared=checkedTray=false;
+            candidate=0;handle=0;
+            log(slot,"RAM · повтор проверки и запуска через "+std::to_string(delay)+" с");
+            return {};
+        }
         return Window{};
     }
     double lastClose=0,identityNotice=0;
@@ -348,13 +392,24 @@ struct Recovery {
     std::optional<Window> poll(std::optional<Window> previous){
         // No previous window is valid only for the explicit initial launch.
         if(previous&&(!previous->id||!previous->pid))return Window{};
+        recovering=previous.has_value();
+        if(*cancel)return Window{};
+        if(retryAt){
+            if(now()<retryAt)return {};
+            // Drain the expired attempt without blocking the input thread.
+            if(probe.valid()){
+                if(probe.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return {};
+                probe.get();
+            }
+            retryAt=0;
+        }
         const Window old=previous.value_or(Window{});
         double t=now();
         if(!since){since=t;log(slot,previous?"RAM · окно закрыто, проверяю завершение процесса":"RAM · подготовка запуска");}
         if((previous&&t-since<.6)||t<q->next||q->busy(slot))return {};
         if(!sent){
             if(lastSuccess&&t-lastSuccess>=300)count=0;
-            if(count>=3)return fail("три частых перезапуска, проверьте профиль");
+            if(!previous&&count>=3)return fail("три частых перезапуска, проверьте профиль");
             if(request.expectedId.isEmpty())return fail("нет проверенного User ID, запуск отменён");
             if(old.id){
                 HANDLE proc=OpenProcess(SYNCHRONIZE,FALSE,old.pid);
@@ -374,29 +429,44 @@ struct Recovery {
                     return {};
                 }
                 if(tray.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return {};
-                auto cleanup=tray.get();checkedTray=true;parent={};
+                auto cleanup=tray.get();checkedTray=true;
                 if(cleanup.handlers||cleanup.skipped)log(slot,"RAM · завершено CrashHandler "+
                     std::to_string(cleanup.handlers)+" · пропущено "+std::to_string(cleanup.skipped));
                 int result=cleanup.tray;
                 if(result)log(slot,result>0?"RAM · фоновый процесс --launch-to-tray завершён":
                     "RAM · фоновый процесс не подтверждён или занят, пропускаю");
             }
+            std::optional<Pids> original;
+            if(previous&&firstSentUtc)original=before;
             before=processes();
             if(before.contains(old.pid))return {};
-            q->owner=slot;sent=t;++count;seen=matched=-1;sentUtc=0;
+            replyAt=0;pendingResponse=false;
+            q->owner=slot;sent=t;if(!retries)++count;seen=matched=-1;sentUtc=0;
             log(slot,"RAM · запрашиваю запуск профиля");
-            response=std::async(std::launch::async,launch,request,cancel);
+            response=std::async(std::launch::async,launch,request,cancel,std::move(original));
             return {};
         }
         if(response.valid()){
             if(response.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return {};
             auto reply=response.get();
+            replyAt=t;pendingResponse=!reply.status||reply.mismatched;
+            // The profile may have joined during backoff. Only a fresh,
+            // unique match for the original ID and game can resume this slot.
+            if(reply.mismatched&&recovering&&firstSentUtc){
+                sentUtc=firstSentUtc;
+                log(slot,"RAM · повторный запуск не отправлен, сверяю поздний вход");
+            }else{
             if(reply.mismatched)return fail("профиль уже открыт или RAM не подтвердил его User ID перед запуском");
             if(reply.status==401||reply.status==403)return fail("доступ отклонён, проверьте разрешение LaunchAccount");
-            sentUtc=reply.since;
+            if(!firstSentUtc)firstSentUtc=reply.since;
+            sentUtc=firstSentUtc;
             if(!reply.status)log(slot,"RAM · нет ответа, код WinHTTP "+std::to_string(reply.error)+" · проверяю вход без повторной команды");
             else log(slot,"RAM · HTTP "+std::to_string(reply.status)+(reply.confirmed?" · команда принята":" · ответ неоднозначен")+" · проверяю вход по User ID и игре");
+            }
         }
+        if(recovering&&retryTimeout(t-sent,t-replyAt,pendingResponse,int(before.size()),seen,matched,stable>0)&&
+           !probe.valid()&&processes()==before)
+            return fail(std::to_string(int(t-sent))+" с без подтверждения входа и без изменения списка процессов");
         if(initialBatch&&firstTimeout(t-sent,int(before.size()),seen,matched,stable>0)&&
            !probe.valid()&&processes()==before)
             return fail("30 с без нового клиента · перейду к другим профилям");
@@ -458,6 +528,7 @@ struct Recovery {
         // The successful async probe already verified the latest join and
         // returned its handle. No second blocking scan on the input thread.
         journal=std::move(result.journal);
+        retries=0;retryAt=0;firstSentUtc=0;recovering=false;
         q->clients[slot]=pid;
         requestedJoin={};closeWindow=0;forceChecked=false;recheck={};
         parent={};checkedTray=false;lastSuccess=t;warned=false;handle=0;closing=0;q->owner=0;q->next=t+.5;since=sent=stable=0;candidate=0;
@@ -473,7 +544,9 @@ Connection readConfig(const QString& path){
     int port=ini.value("WebServer/WebServerPort",defaultPort).toInt();
     auto pass=ini.value("WebServer/Password").toString();
     if(port<1024||port>65535||pass.size()<6)return {};
-    return {pass,enabled("General/AutoCloseLastProcess"),enabled("General/EnableMultiRbx"),port};
+    // QSettings maps the INI [General] section to root keys.
+    auto general=[&](QString key){return ini.value(key,ini.value("General/"+key,false)).toBool();};
+    return {pass,general("AutoCloseLastProcess"),general("EnableMultiRbx"),port};
 }
 Connection config(){
     HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
@@ -814,7 +887,18 @@ static void retryMissing(const vector<Job>& jobs,vector<Job>& ready,const std::m
     }
     std::sort(ready.begin(),ready.end(),[](auto& a,auto& b){return a.opt.slot<b.opt.slot;});
 }
-uintptr_t launchBatch(vector<Job>& jobs,Profiles& profiles,Logger log,const std::atomic<bool>& stop,TrayWatch* monitor){
+bool validSix(const Profiles& profiles){
+    auto conn=config();
+    if(profiles.size()!=6||conn.secret.isEmpty()||!conn.multi||conn.autoClose)return false;
+    auto ids=directory(conn);
+    std::set<QString> selected;
+    for(auto& [slot,r]:profiles){
+        auto it=ids.find(r.name.toLower());
+        if(it==ids.end()||it->second.isEmpty()||!selected.insert(it->second).second)return false;
+    }
+    return true;
+}
+uintptr_t launchBatch(vector<Job>& jobs,Profiles& profiles,Logger log,const std::atomic<bool>& stop,TrayWatch* monitor,bool resume){
     if(jobs.empty())throw Lost("RAM · выберите аккаунты");
     auto check=[&]{if(stop||(GetAsyncKeyState(VK_END)&0x8000))throw Stopped{};};
     auto conn=config();
@@ -830,6 +914,8 @@ uintptr_t launchBatch(vector<Job>& jobs,Profiles& profiles,Logger log,const std:
         auto it=ids.find(req.name.toLower());
         if(it!=ids.end()&&requested.insert(it->second).second)req.expectedId=it->second;
     }
+    if(resume&&(selected!=6||requested.size()!=6||!conn.multi||conn.autoClose))
+        throw Lost("RAM · план изменился, отмена обновления");
     std::map<int,qint64> pending;
     std::map<int,int> attempts;
     auto open=[&](int slot)->Window{
@@ -838,6 +924,16 @@ uintptr_t launchBatch(vector<Job>& jobs,Profiles& profiles,Logger log,const std:
         auto& req=profiles.at(slot);
         if(req.expectedId.isEmpty()){
             log(slot,"RAM · нет уникального User ID, пропускаю профиль");return {};
+        }
+        if(resume){
+            vector<std::pair<Window,QString>> found;
+            for(auto w:enumerate())found.emplace_back(w,detect(w).name);
+            auto existing=uniqueMatch(found,req.expectedId);
+            if(existing.id&&alive(existing)){
+                if(monitor)monitor->watch(existing,slot);
+                log(slot,"RAM · подхвачено открытое окно по User ID");
+                return existing;
+            }
         }
         if(occupied(activeIds(processes()),req.expectedId)){
             log(slot,"RAM · профиль уже в игре, второй запуск отменён · для открытого окна используйте F7");
@@ -937,6 +1033,14 @@ uintptr_t launchBatch(vector<Job>& jobs,Profiles& profiles,Logger log,const std:
     log(0,"RAM · подтверждено окон "+std::to_string(ready.size())+" из "+std::to_string(selected));
     if(ready.empty())throw Lost("RAM · нет подтверждённых окон для запуска");
     jobs=std::move(ready);
+    if(resume){
+        for(auto& j:jobs){
+            check();
+            if(alive(j.window))SetWindowPos(HWND(j.window.id),HWND_TOP,0,0,0,0,
+                SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
+        }
+        Sleep(180);
+    }
     check();tileWindows(jobs,log,&stop);check();
     auto owner=uintptr_t(GetForegroundWindow());
     auto hasFocus=[&]{return std::any_of(jobs.begin(),jobs.end(),[&](const Job& j){return j.window.id==owner;});};
@@ -955,6 +1059,44 @@ uintptr_t launchBatch(vector<Job>& jobs,Profiles& profiles,Logger log,const std:
 }
 bool schedulerTest(){
     {
+        Recovery r;r.q=std::make_shared<Queue>();r.slot=1;r.request.expectedId="42";
+        r.log=[](int,const string&){};
+        for(int i=1;i<=6;++i)r.q->clients[i]=100+i;
+        auto clients=r.q->clients;
+        if(!r.fail("initial"))return false;
+        Window old{};old.id=1;old.pid=101;
+        r.recovering=true;r.firstSentUtc=123;
+        for(int seconds:{15,30,60,180,180}){
+            r.q->owner=1;r.sent=1;r.checkedTray=true;
+            auto start=now();
+            if(r.fail("timeout")||r.retryAt<start+seconds||r.retryAt>now()+seconds||
+               r.q->owner||r.checkedTray||r.sent||r.poll(old)||r.firstSentUtc!=123||
+               r.q->clients!=clients)return false;
+        }
+        r.q->owner=2;
+        if(r.fail("busy")||r.q->owner!=2)return false;
+        *r.cancel=true;
+        if(!r.poll(old)||!r.fail("cancelled"))return false;
+        if(Recovery::retryTimeout(31,4,true,5,5,5,false)||
+           Recovery::retryTimeout(31,6,false,5,5,5,false)||
+           !Recovery::retryTimeout(72,46,true,5,5,5,false)||
+           !Recovery::retryTimeout(31,20,false,5,5,5,false)||
+           Recovery::retryTimeout(72,46,true,5,6,5,false)||
+           Recovery::retryTimeout(72,46,true,5,5,5,true)||
+           !deferRepeat({1,2},{1,2,3},{{1,"a"},{2,"b"}})||
+           deferRepeat({1,2},{1,2,3},{{1,"a"},{2,"b"},{3,"c"}}))return false;
+        fprintf(stderr,"RC20: slow RAM response, new unknown PID, identified peer, stable join OK\n");
+        fprintf(stderr,"RC19: startup vs recovery, 15/30/60/180/180s, late join timestamp, 5 peers, cancellation OK\n");
+    }
+    {
+        QTemporaryDir tmp;if(!tmp.isValid())return false;
+        QFile file(tmp.filePath("general.ini"));
+        if(!file.open(QIODevice::WriteOnly))return false;
+        file.write("[General]\nEnableMultiRbx=true\nAutoCloseLastProcess=false\n[Developer]\nEnableWebServer=true\n[WebServer]\nAllowLaunchAccount=true\nPassword=fixture\n");
+        file.close();auto conn=readConfig(file.fileName());
+        if(!conn.multi||conn.autoClose)return false;
+    }
+    {
         JoinLog anchor{std::make_shared<int>(0),"77-1000",101,200};
         Identity missing{"77-1000",{},{},0};
         Joined line{"42","100",210};
@@ -968,6 +1110,11 @@ bool schedulerTest(){
            fromRetained(missing,anchor,{101,77},line,"42"))return false;
         if(connectionTrace("Lost connection to the game server").empty()||
            !connectionTrace("no event").empty())return false;
+        for(auto code:{"264","277","278"}){
+            auto disconnect=QByteArray("Client:Disconnect setting replicator disconnect reason to ")+code;
+            if(connectionTrace(disconnect).find(code)==string::npos||
+               connectionTrace(disconnect+"\nReport game_join_loadtime:").find(code)!=string::npos)return false;
+        }
     }
     {
         // A launcher may remove the file name between two player starts.

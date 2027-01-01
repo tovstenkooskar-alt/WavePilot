@@ -888,6 +888,18 @@ struct Approach {
     struct Target {int x=-1,y=0,w=0,score=0;};
     Target lock;
     int missing=0,flat=0,high=0,steer=0,blocked=0,avoidX=-1,cool=0,wait=0;
+    // flat measures changes since the previous frame. Retreats and repeated
+    // left/right corrections can lower it forever without getting any closer.
+    int stalledVisits=0,bestOffset=0,deepest=0;
+    bool stalledApproach(Target t,bool fresh){
+        const int offset=std::abs(t.x-200);
+        if(fresh||t.w>=high+6||t.y>=deepest+9||offset+8<=bestOffset){
+            deepest=fresh?t.y:std::max(deepest,t.y);
+            bestOffset=fresh?offset:std::min(bestOffset,offset);
+            stalledVisits=0;
+        }else ++stalledVisits;
+        return stalledVisits>=8&&t.w<66;
+    }
     static int colour(B c){
         int b=c[0],g=c[1],r=c[2];
         if(b>102&&g>72&&b>r+49&&g>r+30)return 0;
@@ -977,6 +989,7 @@ struct Approach {
     void drop(){
         if(lock.x>=0){avoidX=lock.x;cool=8;}
         lock={};missing=flat=high=steer=wait=0;
+        stalledVisits=bestOffset=deepest=0;
     }
 };
 #include "winter_nav.inc"
@@ -1050,6 +1063,17 @@ struct Walker{
         if(lobbySince>0&&std::abs(at.x-200)<38&&(at.width==-1||at.width>=65))
             nearUntil=std::min(lobbySince+205,t+10);
         return at.width==-1||std::abs(at.x-200)<=36;
+    }
+    Action doorStep(const Landmark& at)const{
+        int d=at.x-200;
+        // A wide, verified doorway can straddle x=220 at 800x600. After
+        // repeated alignment, take one short diagonal step past the jamb.
+        if(doorFlat>=2&&doorFlat<6&&zone==plaza&&at.scene==holiday&&
+           at.width>=90&&std::abs(d)>21&&std::abs(d)<=34&&!loading&&
+           !at.start.x&&!at.side&&at.cue!=wrongPad&&at.cue!=avoid)
+            return {d<0?3:9,115,"вхожу по диагонали"};
+        if(std::abs(d)<=21)return {1,205,"вперёд"};
+        return {d<0?2:8,std::clamp(std::abs(d)*3,65,155),"выравниваюсь"};
     }
     bool stalled(double t)const{
         return t-checkpoint>=7&&((zone!=plaza&&zone!=snow)||legMoves>=7);
@@ -1274,9 +1298,22 @@ struct Walker{
         wrongSeries=now()-wrongAt<32?wrongSeries+1:1;
         wrongAt=now();
         ++exitCount;
-        exitStep=3;exitExpiry=now()+12;escapeUntil=now()+16;
+        exitStep=3;exitExpiry=now()+22;escapeUntil=now()+22;
         trail.clear();before.clear();usedHint.clear();pending={};
         pathSteps=turns=idleMoves=0;checkpoint=now();
+    }
+    // Only use this after a confirmed outdoor EXIT. A real lift or a
+    // changed scene always wins over a remembered direction.
+    Action clearPad(const Mat& a,const Mat& b){
+        if(zone!=snow||loading||!exitStep||!outdoors(a)||!outdoors(b))return {};
+        int lane=WinterView::clearPair(a,b);
+        if(!lane)return {};
+        bool centre=WinterView::cyanFloor(a,200)||WinterView::cyanFloor(b,200);
+        if(lane==1&&centre)return {};
+        bool retry=wrongSeries>=2;
+        exitStep=0;winter.resetSearch();
+        escapeUntil=now()+8;
+        return {lane|(retry?16:0),retry?315:255,"EXIT · ухожу на свободный снег, заново ищу Endless"};
     }
     Action leavePad(){
         int step=exitStep--;
@@ -1435,6 +1472,15 @@ struct Walker{
         bool fresh=old.x<0;
         if(fresh){hallBypass=hallSide=0;g.flat=0;g.high=t.w;g.wait=0;g.blocked=0;finish.clear();}
         archSeen=now();g.lock=t;g.missing=0;g.steer=0;
+        // Test actual approach before updating the high-water mark. Do not
+        // store an oscillating approach as a successful lesson.
+        if(g.stalledApproach(t,fresh)){
+            int side=t.x<200?8:t.x>200?2:((branch%2)?8:2);
+            ++branch;g.drop();hallBypass=hallSide=stillCount=0;
+            finish.clear();segment.clear();outstanding={};priorView.clear();
+            pupil.rotate();
+            return {4|side,245,"зал · арка не приближается, меняю подход"};
+        }
         // Turning the camera and sidestepping towards the centre are not
         // failed forward steps. Otherwise a wide offset exhausts the budget.
         if(t.w>=g.high+6){g.high=t.w;g.flat=0;g.blocked=hallBypass=0;}

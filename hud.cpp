@@ -854,6 +854,24 @@ static Panel docked(const Mat& f){
     }
     return {};
 }
+// On a docked card the currency sign occupies its own row. Never guess
+// a numeric value here. The blue and red neighbours are checked by docked().
+bool compactOffer(const Mat& frame,const Panel& p){
+    if(frame.empty()||!p.open||!p.offer||p.maximum||p.name.empty()||
+       cv::countNonZero(p.name)<12||!p.dismiss.x||p.buy.y<120||p.buy.y>143||
+       !(p.buy.x==17||p.buy.x==252||p.buy.x==255))return false;
+    auto image=scaled(frame,960,540);
+    auto region=image(Rect(3*p.buy.x-26,3*p.buy.y-17,54,36));
+    if(maxLabel(region))return false;
+    auto binary=mask(region,[](B c){return c[1]>72&&c[1]>std::max(c[0],c[2])+39;});
+    Mat trans;cv::transpose(binary,trans);
+    auto bands=runs(trans,1);
+    if(bands.size()!=2||bands[0].width<5||bands[0].width>17||bands[0].height>17||
+       std::abs(bands[0].y+bands[0].height/2-27)>5||bands[1].x<16||
+       bands[1].width<5||bands[1].height<20)return false;
+    auto glyphs=runs(binary.rowRange(bands[1].x,bands[1].br().x));
+    return glyphs.size()>=3&&glyphs.size()<=5;
+}
 UpgradeStats readStats(const Mat& frame,const Panel& p){
     if(!p.open||p.maximum||frame.empty())return {};
     Mat area=panelArea(frame,p);

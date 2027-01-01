@@ -49,6 +49,7 @@ struct UpgradeStats {
         next.cooldown>=current.cooldown*.15&&next.cooldown<=current.cooldown*2;}
     bool operator==(const UpgradeStats&)const=default;
 };
+bool compactOffer(const Mat&,const Panel&);
 UpgradeStats readStats(const Mat&,const Panel&);
 inline bool buildInstead(int cost,int upgrade,int remaining,const Stats& card,const UpgradeStats& change){
     if(cost<=0||remaining==0)return false;

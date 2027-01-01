@@ -30,6 +30,7 @@
 #include <QDialogButtonBox>
 #include <QLineEdit>
 #include "ram.hpp"
+#include "tray_icons.hpp"
 
 using namespace wp;
 namespace {
@@ -78,54 +79,98 @@ BOOL CALLBACK findPreviousApp(HWND h,LPARAM data){
     *reinterpret_cast<PreviousApp*>(data)={title,pid};
     return FALSE;
 }
-// Keep the familiar last-run.log for old readers, plus a bounded independent file per run.
+// Append-only run segments plus a live mirror of the current segment.
 class RunLogs {
-    QString last,archive;
-    static constexpr qint64 limit=16*1024*1024;
+    QString root,last,archive,base,header;
+    qint64 limit=16*1024*1024;
+    int part=0;
+    bool warned=false;
     static bool append(const QString& path,const QByteArray& bytes){
         if(path.isEmpty())return false;
         QFile file(path);
-        return file.open(QIODevice::WriteOnly|QIODevice::Append)&&file.size()+bytes.size()<=limit&&
-            file.write(bytes)==bytes.size();
+        return file.open(QIODevice::WriteOnly|QIODevice::Append)&&
+            file.write(bytes)==bytes.size()&&file.flush();
+    }
+    void prune(){
+        static const QRegularExpression generated(R"(^session-\d{8}-\d{6}-\d{3}-\d{1,2}(-part-\d+)?\.log$)");
+        QDir dir(root+"/runs");
+        qint64 size=0;int count=0;
+        for(auto& info:dir.entryInfoList({"session-*.log"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
+            if(info.filePath()==archive||!generated.match(info.fileName()).hasMatch())continue;
+            size+=info.size();
+            if(++count>=40||size>64LL*1024*1024)QFile::remove(info.absoluteFilePath());
+        }
+    }
+    bool mirror(){
+        QFile file(root+"/last-run.log");last.clear();
+        if(!file.open(QIODevice::WriteOnly|QIODevice::Truncate))return false;
+        last=file.fileName();return true;
+    }
+    bool rotate(){
+        if(base.isEmpty())return false;
+        QString name=base+QString("-part-%1.log").arg(part+1,4,10,QChar('0'));
+        QFile file(name);
+        if(!file.open(QIODevice::WriteOnly|QIODevice::NewOnly))return false;
+        auto stamp=QDateTime::currentDateTime();
+        auto prefix=(header+"\n"+stamp.toString("HH:mm:ss")+"   Продолжение · "+stamp.toString("yyyy-MM-dd")+
+                     " · часть "+QString::number(part+1)+"\n").toUtf8();
+        if(file.write(prefix)!=prefix.size()||!file.flush()){file.remove();return false;}
+        file.close();archive=name;++part;
+        if(mirror())append(last,prefix);
+        prune();return true;
     }
 public:
-    bool start(const QString& root){
-        archive.clear();last.clear();
+    // Independent of the Qt log queue, including on exit from the worker.
+    static void state(const QString& dir,const QString& msg){
+        auto path=dir+"/run-state.log";
+        if(QFileInfo(path).size()>1024*1024){
+            QFile::remove(dir+"/run-state.previous.log");
+            QFile::rename(path,dir+"/run-state.previous.log");
+        }
+        append(path,(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss")+"   "+msg+"\n").toUtf8());
+    }
+    bool start(const QString& folder){
+        root=folder;archive.clear();last.clear();base.clear();header.clear();part=1;warned=false;
         QDir dir(root+"/runs");
         if(QDir().mkpath(dir.absolutePath())){
             QString tag=QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz");
             for(int i=0;i<100;i++){
                 QFile file(dir.filePath("session-"+tag+"-"+QString::number(i)+".log"));
-                if(file.open(QIODevice::WriteOnly|QIODevice::NewOnly)){archive=file.fileName();break;}
+                if(file.open(QIODevice::WriteOnly|QIODevice::NewOnly)){
+                    archive=file.fileName();base=archive.chopped(4);break;
+                }
                 if(!file.exists())break;
             }
-            if(!archive.isEmpty()){
-                qint64 size=0;int count=0;
-                static const QRegularExpression generated(R"(^session-\d{8}-\d{6}-\d{3}-\d{1,2}\.log$)");
-                for(auto& info:dir.entryInfoList({"session-*.log"},QDir::Files|QDir::NoSymLinks,QDir::Time)){
-                    if(info.filePath()==archive||!generated.match(info.fileName()).hasMatch())continue;
-                    size+=info.size();
-                    if(++count>=40||size>80*1024*1024)QFile::remove(info.absoluteFilePath());
-                }
-            }
+            if(!archive.isEmpty())prune();
         }
-        QFile file(root+"/last-run.log");
-        if(file.open(QIODevice::WriteOnly|QIODevice::Truncate))last=file.fileName();
-        return !archive.isEmpty()&&!last.isEmpty();
+        return mirror()&&!archive.isEmpty();
     }
-    void write(const QString& line){
+    bool write(const QString& line){
+        if(header.isEmpty())header=line;
         auto bytes=(line+"\n").toUtf8();
-        append(archive,bytes);append(last,bytes);
+        if(std::max(QFileInfo(last).size(),QFileInfo(archive).size())+bytes.size()>limit&&!rotate()){
+            if(!warned){warned=true;return false;}
+            return true;
+        }
+        bool stored=append(archive,bytes);
+        bool mirrored=append(last,bytes);
+        if((!stored||!mirrored)&&!warned){warned=true;return false;}
+        return true;
     }
     static bool check(){
         QTemporaryDir tmp;if(!tmp.isValid())return false;
-        RunLogs out;
+        RunLogs out;out.limit=200;
         if(!out.start(tmp.path()))return false;
-        auto first=out.archive;out.write("test-one");
+        auto first=out.archive;out.write("test-one");out.write(QString(177,'a'));
+        if(!out.write("test-after-limit")||out.archive==first||out.part!=2)return false;
+        auto text=[](QString path){QFile f(path);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray{};};
+        if(!text(first).startsWith("test-one\n")||!text(out.archive).endsWith("test-after-limit\n")||
+           text(out.last)!=text(out.archive))return false;
+        state(tmp.path(),"End");
+        if(!text(tmp.path()+"/run-state.log").endsWith("End\n"))return false;
         if(!out.start(tmp.path())||first==out.archive)return false;
         out.write("test-two");
-        auto text=[](QString path){QFile f(path);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray{};};
-        return text(first)=="test-one\n"&&text(out.archive)=="test-two\n"&&text(out.last)==text(out.archive);
+        return text(out.last)=="test-two\n"&&text(out.archive)==text(out.last);
     }
 };
 bool verifyInstance(){
@@ -144,6 +189,8 @@ bool verifyInstance(){
     return afterClose.acquire(key.c_str());
 }
 QString home(){
+    if(QCoreApplication::arguments().contains("--six")||QCoreApplication::arguments().contains("--six-check"))
+        return QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath("WavePilotSix/Data");
     QDir application(QApplication::applicationDirPath());
     if(QFile::exists(application.filePath("local-data.flag")))return application.filePath("Data");
     return QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath("WavePilot4");
@@ -186,10 +233,24 @@ struct App:QWidget{
     std::atomic<bool> stop=false;
     std::thread worker;
     std::unique_ptr<ram::TrayWatch> trayWatch;
+    bool trayScheduled=false;
+    void refreshTray(){
+        if(verify)return;
+        auto result=icons::refresh();
+        if(result.before>=0&&result.after>=0)
+            message(QString("Трей Windows · значков до %1 · после %2").arg(result.before).arg(result.after));
+    }
     void enableTrayWatch(){
         if(verify||trayWatch)return;
         trayWatch=std::make_unique<ram::TrayWatch>([this](int slot,const string& event){
             QMetaObject::invokeMethod(this,[this,slot,event]{
+                if(event=="tray-refresh"){
+                    if(!trayScheduled){
+                        trayScheduled=true;
+                        QTimer::singleShot(800,this,[this]{trayScheduled=false;refreshTray();});
+                    }
+                    return;
+                }
                 // A former slot may now belong to a new run. Do not write to its
                 // status, HUD or match log, and never steal foreground focus.
                 QString line=QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss")+
@@ -447,7 +508,7 @@ struct App:QWidget{
         shortcutDown=chord;f7Down=f7;
     }
     App(bool verify):verify(verify){
-        setWindowTitle("WavePilot 5.0 RC 15");
+        setWindowTitle("WavePilot 5.0 RC 20");
         setWindowIcon(QIcon(local("compat/wave.ico")));
         setMinimumSize(866,575);resize(975,655);
         setStyleSheet(R"(
@@ -473,7 +534,7 @@ struct App:QWidget{
         auto layout=new QVBoxLayout(this);layout->setContentsMargins(23,18,23,20);layout->setSpacing(13);
         auto row=[&](){auto r=new QHBoxLayout;layout->addLayout(r);r->setSpacing(12);return r;};
         auto label=[](QString text,const char* key="muted"){auto l=new QLabel(text);l->setObjectName(key);return l;};
-        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 15","version"));
+        auto top=row();top->addWidget(label("WavePilot","brand"));top->addWidget(label("5.0 RC 20","version"));
         top->addStretch();
         auto small=new QPushButton("Мини-HUD   Ctrl+Alt+W");
         recoveryBox->setToolTip("Перезапуск при отключении или закрытии через Roblox Account Manager. Привязка логинов при F7.");
@@ -487,7 +548,7 @@ struct App:QWidget{
         hud.setStyleSheet("QWidget{background:#101a29;color:#e3edf7;font:10pt 'Segoe UI';}QLabel#flag{color:#6ce4bd;font-weight:600;}");
         auto wrap=new QVBoxLayout(&hud);wrap->setContentsMargins(14,8,14,9);wrap->setSpacing(3);
         auto line=new QHBoxLayout;
-        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 15"));line->addStretch();
+        line->addWidget(new QLabel("<b>WavePilot</b>   5.0 RC 20"));line->addStretch();
         hudState->setObjectName("flag");line->addWidget(hudState);wrap->addLayout(line);
         hudText->setWordWrap(true);wrap->addWidget(hudText,1);
         auto keys=new QLabel("F7  пуск      End  стоп      Ctrl+Alt+W  окно");
@@ -553,9 +614,12 @@ struct App:QWidget{
         connect(arrange,&QPushButton::clicked,this,[this]{start(true);});
         bottom->addWidget(haltButton);bottom->addWidget(runButton);
         runButton->setShortcut(QKeySequence(Qt::Key_F7));
-        connect(refresh,&QPushButton::clicked,this,[this]{scan();});
+        refresh->setToolTip("Обновить список окон и значки скрытой области трея Windows");
+        connect(refresh,&QPushButton::clicked,this,[this]{scan();refreshTray();});
         connect(runButton,&QPushButton::clicked,this,[this]{start();});
-        connect(haltButton,&QPushButton::clicked,this,[this]{stop=true;state->setText("Останавливаю…");});
+        connect(haltButton,&QPushButton::clicked,this,[this]{
+            if(six){QFile halt(home()+"/PAUSE");if(!halt.open(QIODevice::WriteOnly))message("Не удалось сохранить PAUSE");}
+            stop=true;state->setText("Останавливаю…");});
         connect(modelButton,&QPushButton::clicked,this,[this]{
             if(!model.isEmpty())model.clear();
             else model=QFileDialog::getOpenFileName(this,"Выберите доверенную модель сегментации",{},"ONNX (*.onnx)");
@@ -567,7 +631,7 @@ struct App:QWidget{
             else message("Открыл режим 3.0.0 · закройте его перед запуском автопрохода 4.0");
         });
         if(!verify){
-            scan();
+            scan();refreshTray();
             message("Папка данных · "+QDir::toNativeSeparators(home()));
             message("Расположите окна на экране. Не перемещайте мышь во время работы. End останавливает все окна.");
             message("Endless начинает с Naughty и чередует голос по матчам. Модель ONNX необязательна.");
@@ -578,7 +642,37 @@ struct App:QWidget{
         QString line=QTime::currentTime().toString("HH:mm:ss")+"   "+text;
         history->appendPlainText(line);
         hudText->setText(text.left(95));
-        if(running&&!verify&&!lessonLock)logs.write(line);
+        if(running&&!verify&&!lessonLock&&!logs.write(line))
+            history->appendPlainText("Не удалось записать журнал · проверьте свободное место");
+    }
+    bool six=false;
+    bool resumeSix(bool checkOnly){
+        auto conn=ram::config();
+        ram::Profiles plan;QStringList maps;
+        bool priv=settings.value("private471",true).toBool();
+        QString code=priv?ram::readInvite(ram::invitePath()):QString{};
+        if(priv&&code.isEmpty()){fprintf(stderr,"Private server unavailable\n");return false;}
+        settings.beginGroup("batch");
+        auto keys=settings.childGroups();settings.endGroup();
+        std::sort(keys.begin(),keys.end(),[](auto a,auto b){return a.toInt()<b.toInt();});
+        for(auto k:keys){
+            auto key="batch/"+k+"/";
+            if(!settings.value(key+"on").toBool())continue;
+            auto user=settings.value(key+"name").toString(),map=settings.value(key+"map").toString();
+            if(user.isEmpty()||!modes().contains(map)||map==modes().first())return false;
+            maps<<map;plan[int(maps.size())]={user,conn.secret,code,conn.port};
+        }
+        if(checkOnly)fprintf(stderr,"saved=%d selected=%d multi=%d close=%d\n",int(keys.size()),int(plan.size()),int(conn.multi),int(conn.autoClose));
+        if(!ram::validSix(plan))return false;
+        if(checkOnly)return true;
+        six=true;
+        recoveryBox->setChecked(true);transit->setChecked(true);tile->setChecked(true);
+        privateServer->setChecked(priv);windows.assign(6,Window{});scan(false);
+        for(int i=0;i<6;i++){
+            table->item(i,0)->setCheckState(Qt::Checked);
+            static_cast<QComboBox*>(table->cellWidget(i,2))->setCurrentText(maps[i]);
+        }
+        start(false,std::move(plan));return running;
     }
     void planBatch(){
         if(running||mini)return;
@@ -762,9 +856,10 @@ struct App:QWidget{
         if(layoutOnly){CloseHandle(lock);message("Сетка готова · автопроход не запущен");return;}
         QDir().mkpath(home());
         bool logging=verify||logs.start(home());
+        if(!verify)RunLogs::state(home(),QString("RC 20 · запуск · окон %1").arg(jobs.size()));
         controls(true);stop=false;
         if(!logging)message("Не удалось создать журнал запуска · проверьте доступ к папке данных");
-        message(QString("WavePilot 5.0 RC 15 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
+        message(QString("WavePilot 5.0 RC 20 · выбрано окон %1 из %2").arg(jobs.size()).arg(windows.size()));
         message("Папка данных · "+QDir::toNativeSeparators(home()));
         for(const auto& j:jobs){
             const auto& o=j.opt;
@@ -795,8 +890,10 @@ struct App:QWidget{
         if(!profiles.empty())message("RAM · восстановление после закрытия · перезапуск через 180 с в лобби");
         else message("RAM · восстановление через Account Manager выключено");
         worker=std::thread([this,jobs,owner,file,data,lock,launching,tucked,profiles=std::move(profiles)]() mutable {
-            QString result="Остановлено";
-            auto log=[this](int slot,const string& msg){
+            QString result="Все задания завершены";
+            const QString root=QString::fromStdWString(data);
+            auto log=[this,root](int slot,const string& msg){
+                if(!verify&&!slot&&msg.starts_with("Контроль ·"))RunLogs::state(root,QString::fromStdString(msg));
                 QMetaObject::invokeMethod(this,[this,slot,msg]{
                     auto text=QString::fromStdString(msg);
                     if(!slot&&running&&!stop){
@@ -818,7 +915,8 @@ struct App:QWidget{
                     catch(const std::exception&){model.reset();log(0,"Модель несовместима · использую OpenCV");}
                 }
                 if(launching){
-                    owner=ram::launchBatch(jobs,profiles,log,stop,trayWatch.get());
+                    owner=ram::launchBatch(jobs,profiles,log,stop,trayWatch.get(),six);
+                    if(six)RunLogs::state(root,QString("BOUND %1").arg(jobs.size()));
                     QMetaObject::invokeMethod(this,[this,jobs]{
                         for(auto& j:jobs){
                             auto w=j.window;int i=j.opt.slot-1;windows[i]=w;
@@ -833,8 +931,17 @@ struct App:QWidget{
                 auto input=desktop(owner,stop);
                 input->wait(380);
                 run(*input,jobs,stop,log,data,model);
-            }catch(Stopped&){}catch(const std::exception& e){result=QString::fromUtf8(e.what());}
+                if(stop)result="Остановлено кнопкой Стоп или при закрытии";
+            }catch(Stopped&){result=stop?"Остановлено кнопкой Стоп или при закрытии":"Остановлено клавишей End";}
+            catch(const Lost& e){result="Остановка ввода · "+QString::fromUtf8(e.what());}
+            catch(const cv::Exception& e){result=QString("Ошибка обработки кадра OpenCV · код %1").arg(e.code);}
+            catch(const std::exception&){result="Ошибка рабочего потока";}
             catch(...){result="Ошибка обработки игрового окна";}
+            if(six&&(result.contains("клавишей End")||(result.startsWith("Остановка ввода")&&!result.contains("Автосетка")&&!result.contains("RAM ·"))||
+                      (stop&&!QFileInfo::exists(root+"/switch-"+QString::number(QCoreApplication::applicationPid()))))){
+                QFile halt(root+"/PAUSE");if(!halt.open(QIODevice::WriteOnly))RunLogs::state(root,"Не удалось сохранить PAUSE");
+            }
+            if(!verify)RunLogs::state(root,"RC 20 · завершение · "+result);
             CloseHandle(lock);
             QMetaObject::invokeMethod(this,[this,result,launching,tucked]{message(result);controls(false);if(launching)scan();if(tucked&&isMinimized())showNormal();},Qt::QueuedConnection);
         });
@@ -850,28 +957,36 @@ int main(int argc,char** argv){
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     cv::setNumThreads(1);
     QApplication app(argc,argv);
-    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 15");
+    app.setApplicationName("WavePilot");app.setApplicationVersion("5.0 RC 20");
     auto args=app.arguments();
     if(args.contains("--ram-check"))return ram::checkIdentities();
-    bool verify=args.contains("--verify")||args.contains("--test");
+    bool preflight=args.contains("--six-check");
+    bool verify=preflight||args.contains("--verify")||args.contains("--test");
     AppInstance instance;
     if(!verify){
         if(!instance.acquire(L"Local\\WavePilot.Desktop.UI.4")){
             QString reason=instance.error==ERROR_ALREADY_EXISTS?
                 QString("WavePilot уже запущен. Переключитесь в его окно через Alt+Tab."):
                 QString("Не удалось проверить запуск WavePilot. Код Windows %1.").arg(instance.error);
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 15",reason);
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 20",reason);
             return 0;
         }
         PreviousApp other;
         EnumWindows(findPreviousApp,reinterpret_cast<LPARAM>(&other));
         if(other.pid){
-            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 15",
-                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 15.").arg(other.title).arg(other.pid));
+            QMessageBox::warning(nullptr,"WavePilot 5.0 RC 20",
+                QString("Уже открыта программа %1 (PID %2). Закройте её и снова запустите 5.0 RC 20.").arg(other.title).arg(other.pid));
             return 0;
         }
-    }else if(!gridSelfTest()||!verifyInstance()||!RunLogs::check()||!ram::test())return 99;
+    }else if(!icons::grid(240,240,40,40,34)||icons::grid(240,240,40,40,37)||icons::grid(0,0,0,0,0)||!gridSelfTest()||!verifyInstance()||!RunLogs::check()||!ram::test())return 99;
     App window(verify);
+    if(preflight)return window.resumeSix(true)?0:111;
+    if(!verify&&args.contains("--six")){
+        if(QFileInfo::exists(home()+"/PAUSE"))return 113;
+        window.show();
+        QTimer::singleShot(400,&window,[&]{if(!window.resumeSix(false))app.exit(112);});
+        return app.exec();
+    }
     if(verify){
         if(qEnvironmentVariableIsSet("WP_TEST_RAM_LIST")){
             bool valid=false;

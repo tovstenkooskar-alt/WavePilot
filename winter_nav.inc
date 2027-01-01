@@ -23,6 +23,30 @@ struct WinterView {
         }
         return rows>=14&&ribbon>=40;
     }
+    // Estimate a clear landing strip on either side of the avatar. In a
+    // reverse view, S sends us straight back onto the pad we just exited.
+    static int openLane(const Mat& m){
+        if(!outdoors(m))return 0;
+        int dry[2]{},pad[2]{};
+        for(int y=131;y<=205;y+=2)for(int side=0;side<2;++side){
+            for(int d=35;d<=125;d+=2){
+                auto c=m.at<B>(y,200+(side?d:-d));
+                if(d<=82&&c[2]>175&&c[1]>151&&c[0]>116&&c[2]>c[0]+12&&
+                   c[2]-c[1]<56&&c[1]-c[0]<61)++dry[side];
+                if(c[0]>148&&c[1]>119&&c[0]>c[2]+53&&c[1]>c[2]+23)++pad[side];
+            }
+        }
+        bool left=dry[0]>=530&&pad[0]<45,right=dry[1]>=530&&pad[1]<45;
+        if(left&&right)return 1;
+        if(left)return 2;
+        if(right)return 8;
+        return 0;
+    }
+    static int clearPair(const Mat& a,const Mat& b){
+        if(delta(describe(a),describe(b))>=23)return 0;
+        int lane=openLane(b);
+        return lane&&lane==openLane(a)?lane:0;
+    }
     static bool cyanFloor(const Mat& m,int x){
         int total=0,row=0;
         for(int y=105;y<220;y+=2){
@@ -150,6 +174,19 @@ struct WinterView {
         v.path=plankPath(b);
         v.clear=outdoors(a)&&outdoors(b);
         v.blue=cyanFloor(b,200)&&cyanFloor(a,200);
+        // Two separate striped queues can leave the exact centre dry.
+        // Confirm both rows on snow before discarding a stale stair target.
+        // A tree or stair side cue must keep its safe sidestep (RC7).
+        if(v.clear&&sign.x<0&&!v.blue&&!v.side&&!at.side){
+            auto row=queueDoors(b);
+            if(row.count>=2&&std::abs(row.x-200)<=85){
+                auto prev=queueDoors(a);
+                if(prev.count>=2&&std::abs(prev.x-row.x)<=14&&std::abs(prev.y-row.y)<=14){
+                    v.blue=true;
+                    return v;
+                }
+            }
+        }
         if(sign.x>=0&&v.tree>=0&&v.blue&&wrapped(a)&&wrapped(b))
             v.giftSide=v.tree>200?2:8;
         if(sign.x>=0&&(v.giftSide||!cyanFloor(b,sign.x))){

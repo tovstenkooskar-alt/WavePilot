@@ -37,6 +37,7 @@ public:
     void cancel();
 };
 void bindProfiles(std::vector<wp::Job>&,const Profiles&,wp::Logger,TrayWatch* =nullptr);
-uintptr_t launchBatch(std::vector<wp::Job>&,Profiles&,wp::Logger,const std::atomic<bool>&,TrayWatch*);
+uintptr_t launchBatch(std::vector<wp::Job>&,Profiles&,wp::Logger,const std::atomic<bool>&,TrayWatch*,bool resume=false);
+bool validSix(const Profiles&);
 bool test();
 }

@@ -472,13 +472,13 @@ struct Unit{
     double next=0,priceUntil=0;
     bool maximum=false,verifiedPanel=false;
     int offset=0,lastVisit=0,noOffer=0;
-    int failedVisits=0;
+    int failedVisits=0,trialCash=-1;
     bool retired()const{return maximum||failedVisits>=10;}
     // A failed blind purchase is not a quote. Retry on income or timeout.
     int failedCash=-1,blindMiss=0;
     double retryAt=0;
     bool waiting(int cash,double t)const{
-        return failedCash>=0&&t<retryAt&&cash<failedCash+std::max(250,failedCash/2);
+        return (trialCash>=0&&cash<=trialCash)||(failedCash>=0&&t<retryAt&&cash<failedCash+std::max(250,failedCash/2));
     }
     void deferBlind(int cash,double t){
         failedCash=cash;blindMiss=std::min(4,blindMiss+1);
@@ -489,7 +489,7 @@ struct Unit{
         int delay=std::min(60,4<<(noOffer-1));
         next=t+delay;return delay;
     }
-    void clearBlind(){failedCash=-1;blindMiss=0;retryAt=0;}
+    void clearBlind(){trialCash=failedCash=-1;blindMiss=0;retryAt=0;}
     Mat title{};
     Unit(P position,int card=0):base(position),slot(card){}
     bool identifies(const Panel& panel)const{
@@ -734,6 +734,31 @@ struct Session{
         cardLast=t;return t-cardSince>=75;
     }
     double lostLobby=0,nextLobbyDiagnostic=0;
+    bool awaitRestoredBattle=false;
+    // A portal-coloured scene can satisfy lobby::hud on two adjacent
+    // captures. Keep match state until a later visit confirms the return.
+    double lobbyCandidate=0;
+    bool confirmLobbyReturn(double t){
+        if(!lobbyCandidate||t<lobbyCandidate||t-lobbyCandidate>20){
+            lobbyCandidate=t;return false;
+        }
+        return t-lobbyCandidate>=.85;
+    }
+    static bool hasBattleHud(const Mat& f){
+        return outcome(f).state!=Outcome::unknown||vote(f)||panel(f).open||
+            healthPercent(f)>=0||(board(f)&&(balance(f)>=0||waveNumber(f)>0));
+    }
+    struct OpeningLog {
+        int locked=0,cards=0,red=0,missing=0,rejected=0,pressed=0;
+        string summary()const{
+            return string("Без постановки · ")+(!locked?"выход и дорога не подтверждены":
+                !cards?"обзор найден, карточка не нажата":
+                !pressed?"карточка нажата, место не подтверждено":"клик по полю без подтверждения")+
+                " · обзоров "+std::to_string(locked)+" · карточек "+std::to_string(cards)+
+                " · красных "+std::to_string(red)+" · без силуэта "+std::to_string(missing)+
+                " · отклонений геометрии "+std::to_string(rejected)+" · кликов по полю "+std::to_string(pressed);
+        }
+    } openingLog;
     bool finished=false,resultSeen=false,playing=false,voted=false,switched=false;
     int replayTries=0,voteTries=0,speedTries=0,turns=0,accepted=0,upgrades=0,empty=0,zoom=0;
     int panelIndex=-1,missingExit=0;
@@ -756,6 +781,15 @@ struct Session{
     int exitScans=0;
     double scanReport=0;
     double scoutDue=0;
+    bool continueOpeningScan(const Plan& view,double elapsed)const{
+        // Once both scouting steps are spent, a blue entrance alone must
+        // not force a full rotation through the other windows. The caller
+        // has re-read the HUD, and a purchase still requires a new view.
+        const bool search=!view.exits()&&!view.roof&&(!view.entries()||scoutSteps>=2)&&
+            playing&&!resultSeen&&units.empty()&&owned.empty()&&!deployedCount()&&
+            !pending&&!receipt&&!upgradeTicket&&history.wave<3&&job.opt.turn;
+        return dispatch::nextScan(crowded,job.opt.infinite,search,urgent(),elapsed);
+    }
     bool scout(const Mat& frame,const Plan& a){
         if(!playing||!job.opt.turn||!started||accepted==1||!owned.empty()||!units.empty()||
            deployedCount()||receipt||pending||upgradeTicket||closing||awaitPanel>=0||a.roof||
@@ -802,6 +836,12 @@ struct Session{
     // postpone visits. Spending still requires a current panel and balance.
     struct Quote {int cost;double until;};
     std::map<std::pair<int,int>,Quote> quotes;
+    // If another verified purchase consumed funds, count the next income
+    // from the post-purchase balance, not from an obsolete high watermark.
+    void afterPurchase(int balanceAfter){
+        if(balanceAfter<0)return;
+        for(auto& u:units)if(u.trialCash>balanceAfter)u.trialCash=balanceAfter;
+    }
     int knownPrice(const Unit& u)const{
         if(u.price>0&&u.priceUntil>now())return u.price;
         auto found=quotes.find({u.slot,std::max(1,u.level)});
@@ -952,6 +992,7 @@ struct Session{
         }
     }
     void reset(){
+        lobbyCandidate=0;openingLog={};
         sweepLeft=lastCardX=0;sweepUpgrade=false;sweepAttempts.clear();
         firstSpots.clear();milestoneSaved=false;openingVetoes=0;
         fundsRetry=scoutSteps=exitScans=0;scoutDue=scanReport=0;resultAt=stalledAt=0;recoveryChecks=0;offscreen.clear();preferUpgrade=false;quotes.clear();baseStats.clear();upgradesByCard.clear();recommended=0;allowUpgrade=0;attempt.reset();closing=false;closeFailures=0;recheckFunds=false;zeroAt=lostHudAt=0;steps.clear();cameraView.clear();finalViewKey.clear();guided=0;learnedPitch=0;cameraFrozen=false;
@@ -1010,6 +1051,7 @@ struct Session{
                     memory.losses++;
                     if(plan.exits()&&memory.pose==plan.signature()){memory.pose.clear();memory.spots.clear();memory.steps=0;}
                 }
+                if(playing&&!deployedCount())report(openingLog.summary());
                 if(playing)report("Итог матча · постановок "+std::to_string(deployedCount())+
                     (history.wave?" · волна "+std::to_string(history.wave):"")+
                     " · улучшений "+std::to_string(upgrades)+" · "+(win?"победа":"поражение"));
@@ -1284,7 +1326,7 @@ struct Session{
             };
             // A single short comparison on a cramped shared opening. Never
             // rotate away from an established formation or interrupt a vote.
-            if(shared&&!comparedEdge&&!a.ring&&edge&&!knownView(a.signature())&&
+            if(shared&&!crowded&&!comparedEdge&&!a.ring&&edge&&!knownView(a.signature())&&
                !deployedCount()&&!pending&&!receipt&&!urgent()){
                 comparedEdge=true;
                 int dx=32;
@@ -1368,6 +1410,7 @@ struct Session{
             finalViewKey=CameraSchool::encode(check,verify);cameraView.clear();
         }
         geometry.lock(check,verify,now());fromMemory=false;plan=verify;accepted=1;empty=0;
+        if(!deployedCount())++openingLog.locked;
         if(owned.empty()&&started>0)report("Выход и дорога совпали на двух кадрах · "+
             std::to_string(cvRound((now()-started)*1000))+" мс · без выхода "+
             std::to_string(exitScans)+" проверок · шагов "+std::to_string(scoutSteps));
@@ -1424,7 +1467,13 @@ struct Session{
         const double openingTime=now();
         if(!board(f)||vote(f)||outcome(f).state!=Outcome::unknown)return;
         if(unit.retired()){if(before.open)close();return;}
-        auto failAndClose=[&]{failedVisit(idx);close();};
+        auto deferSelection=[&]{unit.next=std::max(unit.next,now()+1.5);close();};
+        auto skipReading=[&](const string& reason){
+            int delay=unit.deferUnreadable(now());buildNext=true;
+            auto msg=reason+" · юнит "+std::to_string(idx+1)+" · пауза "+std::to_string(delay)+" с";
+            if(unit.noOffer==2)failure(msg,f);else report(msg);
+            close();
+        };
         if(!before.open){
             if(placed(f).limit>0)return;
             unit.lastVisit=++visit;
@@ -1441,9 +1490,18 @@ struct Session{
             sweepStep(true,idx);
             if(shared){
                 awaitPanel=idx;awaitOffset=offset;awaitPanelUntil=now()+20;
-                next=now()+.32;report("Открываю панель · передаю мышь следующему окну");return;
-            }
-            f=read(215);before=panel(f);
+                if(crowded&&unit.verifiedPanel&&!urgent()&&now()-openingTime<.24){
+                    auto quick=read(115);auto shown=panel(quick);
+                    if(shown.open&&shown.offer&&!shown.maximum&&shown.price>0&&unit.identifies(shown)&&
+                       board(quick)&&!vote(quick)&&placed(quick).limit<0&&
+                       outcome(quick).state==Outcome::unknown&&!urgent()){
+                        awaitPanel=-1;f=quick;before=shown;
+                    }
+                }
+                if(awaitPanel>=0){
+                    next=now()+.32;report("Открываю панель · передаю мышь следующему окну");return;
+                }
+            }else{f=read(215);before=panel(f);}
             if(!before.open&&!shared){f=read(210);before=panel(f);}
             if(!before.open){
                 awaitPanel=idx;awaitOffset=offset;awaitPanelUntil=now()+(shared?12.:1.);
@@ -1453,7 +1511,7 @@ struct Session{
 
         }
         if(!unit.identifies(before)){
-            unit.next=now()+3;unit.miss++;report("Выбран соседний юнит · уточняю точку");failAndClose();return;
+            unit.next=now()+3;unit.miss++;report("Выбран соседний юнит · уточняю точку");deferSelection();return;
         }
         relink(unit,before);
         if(unit.retired()){close();return;}
@@ -1475,14 +1533,14 @@ struct Session{
             };
             if(!valid(clean,first)||!valid(checked,second)||changedUnit(first,second)||
                changedUnit(before,first)){
-                unit.next=now()+1;report("Сменилась цель улучшения");failAndClose();return;
+                unit.next=now()+1;report("Сменилась цель улучшения");deferSelection();return;
             }
             if(first.maximum&&second.maximum&&!first.offer&&!second.offer){
                 unit.maximum=true;unit.price=0;unit.priceUntil=0;buildNext=true;
                 report("MAX подтверждён дважды · перехожу к следующему юниту");close();return;
             }
             if(before.maximum||first.maximum||second.maximum){
-                report("MAX неустойчив · пропускаю покупку");failAndClose();return;
+                skipReading("MAX неустойчив · пропускаю покупку");return;
             }
             if(!second.offer&&priceLayout(f,before)&&priceLayout(clean,first)&&priceLayout(checked,second)&&
                first.level==second.level&&before.level==first.level){
@@ -1490,23 +1548,47 @@ struct Session{
                 report("Цена нечёткая · кнопка и юнит подтверждены трижды");
             }
             if(!second.offer||different(first,second)){
-                unit.next=now()+std::min(18,3*(++unit.noOffer));unit.miss++;
-                failure("Не читается кнопка улучшения · проверю следующего юнита",checked);failAndClose();return;
+                skipReading("Не читается кнопка улучшения");return;
             }
             f=checked;before=second;
         }
-        bool layout=before.price<0&&priceLayout(f,before);
+        // Only a confirmed offer may be tried without a quote. A fresh numeric
+        // reading, including an unaffordable one, always takes precedence.
+        bool trial=false;
+        if(before.buy.x&&before.price<=0){
+            io.aim({160,33});
+            auto f1=read(80),f2=read(95);
+            auto first=panel(f1),second=panel(f2);
+            auto safe=[&](const Mat& shot,const Panel& p){
+                return p.open&&p.offer&&!p.maximum&&p.buy==before.buy&&p.dismiss==before.dismiss&&
+                    unit.identifies(p)&&!changedUnit(before,p)&&board(shot)&&!vote(shot)&&
+                    placed(shot).limit<0&&outcome(shot).state==Outcome::unknown;
+            };
+            if(!safe(f1,first)||!safe(f2,second)||different(first,second)){
+                skipReading("Панель неустойчива · пробная покупка отменена");return;
+            }
+            if(first.price<=0&&second.price<=0){
+                if(!compactOffer(f1,first)||!compactOffer(f2,second)){
+                    skipReading("Не подтверждена форма кнопки улучшения");return;
+                }
+                trial=true;
+            }else if(second.price<=0){
+                skipReading("Цена исчезла при проверке · покупка отложена");return;
+            }
+            before=second;f=f2;
+        }
+        bool layout=before.price<0&&!before.buy.x&&priceLayout(f,before);
         int cash=balance(f);
         int repeatedPrice=0;
         // Re-read the actual balance and quote before caching an unaffordable upgrade.
-        if(cash<0||before.price<=0||cash<before.price){
+        if(!trial&&(cash<0||before.price<=0||cash<before.price)){
             if(before.buy.x&&before.price<=0)io.aim({160,33});
             auto second=read(160);auto offer=panel(second);
             if(!offer.offer&&before.price<0&&layout&&priceLayout(second,offer)&&unit.identifies(offer))
                 offer.offer=true;
             if(!offer.offer||offer.maximum||different(before,offer)){
                 report("Изменилась панель · перепроверяю цену");
-                unit.next=now()+.5;failAndClose();return;
+                unit.next=now()+.5;deferSelection();return;
             }
             int reread=balance(second);
             if(reread>=0)cash=reread;
@@ -1533,26 +1615,22 @@ struct Session{
             if(cash>=0&&betterBuild(cards(f),cash,before.price,unit)>=0)buildNext=true;
             defer(cash,before.price);return;
         }
-        if(before.buy.x&&before.price<=0){
-            int delay=unit.deferUnreadable(now());buildNext=true;
-            string msg="Цена на боковой панели не подтверждена · юнит "+std::to_string(idx+1)+
-                " · отложен на "+std::to_string(delay)+" с";
-            if(unit.noOffer==2)failure(msg,f);else report(msg);
-            failAndClose();return;
+        if(trial&&(cash<=0||unit.waiting(cash,now())||knownPrice(unit)>cash)){
+            unit.next=now()+2;close();return;
         }
         io.aim(panelPoint(f,before,{253,127}));
         auto hovered=read(95);auto active=panel(hovered);
         if(!active.open||changedUnit(before,active)||!board(hovered)||vote(hovered)||active.maximum){
-            unit.next=now()+1;report("Панель изменилась при наведении");failAndClose();return;
+            unit.next=now()+1;skipReading("Панель изменилась при наведении");return;
         }
         // When the hovered digits are tinted, recheck the full dollar offer off hover.
         if(!active.offer||different(before,active)){
             io.aim({231,93});
             auto clean=read(110);auto original=panel(clean);
             if(!original.offer&&layout&&before.price<0&&priceLayout(clean,original)&&unit.identifies(original))original.offer=true;
-            if(!original.offer||original.maximum||different(before,original)){report("Цена не подтверждена");failAndClose();return;}
+            if(!original.offer||original.maximum||different(before,original)){skipReading("Цена не подтверждена");return;}
             io.aim(panelPoint(f,before,{253,127}));hovered=read(80);active=panel(hovered);
-            if(!active.open||active.maximum||changedUnit(original,active)||!board(hovered)||vote(hovered)){failAndClose();return;}
+            if(!active.open||active.maximum||changedUnit(original,active)||!board(hovered)||vote(hovered)){deferSelection();return;}
             // Confirm the price twice with the pointer away from the button.
             if(original.price>0&&original.price==before.price)active.price=original.price;
             if(balance(clean)>=0)cash=balance(clean);
@@ -1565,18 +1643,21 @@ struct Session{
         }
         int cost=std::max(before.price,active.price);
         repeatedPrice=before.price==active.price?cost:0;
-        if(before.buy.x&&repeatedPrice<=0){
+        if(trial&&(cost>0||active.buy!=before.buy||active.dismiss!=before.dismiss||!compactOffer(hovered,active))){
+            skipReading("Кнопка изменилась при наведении");return;
+        }
+        if(before.buy.x&&!trial&&repeatedPrice<=0){
             unit.next=now()+1;buildNext=true;
-            report("Боковая панель · перепроверю цену без наведения");failAndClose();return;
+            skipReading("Боковая панель · перепроверю цену без наведения");return;
         }
         if(cost<=0&&(!active.offer||!before.offer)){
-            unit.next=now()+1;report("Перепроверю кнопку улучшения");failAndClose();return;
+            unit.next=now()+1;skipReading("Перепроверю кнопку улучшения");return;
         }
         // The last clean quote and balance belong to this selection only.
         int visible=balance(hovered);
         if(visible>=0)cash=visible;
         else if(cost<=0||before.price!=cost)cash=-1;
-        if(!unit.identifies(active)){unit.next=now()+2;failure("Название юнита при наведении изменилось",hovered);failAndClose();return;}
+        if(!unit.identifies(active)){unit.next=now()+2;failure("Название юнита при наведении изменилось",hovered);deferSelection();return;}
         if(cash<0||(cost>0&&cash<cost)){defer(cash,cost);return;}
         if(outcome(hovered).state!=Outcome::unknown||placed(hovered).limit>0)return;
         if(job.opt.field&&unit.slot&&before.offer&&active.offer){
@@ -1588,7 +1669,7 @@ struct Session{
                 if(level==1&&unit.level==1)baseStats[unit.slot]=stats.current;
             }
             if(repeatedPrice>0)quotes[key]={cost,now()+25};
-            if(!sweepLeft&&now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
+            if(!trial&&!sweepLeft&&now()>=allowUpgrade&&recovery.misses<2&&!plan.road.empty()){
                 auto visibleDeck=cards(hovered);
                 int candidate=betterBuild(visibleDeck,cash,cost,unit);
                 if(candidate>=0&&job.opt.infinite&&deployedCount()>=3&&cost>0&&
@@ -1606,10 +1687,15 @@ struct Session{
         else if(unit.waiting(cash,now())){close();return;}
         auto upgradeButton=panelPoint(hovered,active,{253,127});
         if(upgradeButton!=panelPoint(f,before,{253,127})||active.maximum||before.maximum||unit.retired()){
-            failAndClose();return;
+            deferSelection();return;
         }
         if(urgent())return;
+        if(trial&&(cash<=0||unit.waiting(cash,now())||knownPrice(unit)>cash)){unit.next=now()+2;close();return;}
         io.press(upgradeButton);
+        if(trial){
+            unit.trialCash=cash;
+            report("Пробная прокачка · юнит "+std::to_string(idx+1)+" · кнопку подтвердил дважды");
+        }
         if(crowded)upgradeTicket=UpgradeTicket{idx,active,cash,cost,now()};
         report("Нажал улучшение · баланс $"+std::to_string(cash)+(cost>0?" · цена $"+std::to_string(cost):" · цена нечёткая"));
         if(crowded){next=now()+.28;return;}
@@ -1619,6 +1705,8 @@ struct Session{
     void verifyUpgrade(int idx,const Panel& active,int cash,int cost,Mat first={}){
         auto& unit=units[idx];
         bool bought=false;Panel updated,previous;
+        int remaining=-1;
+        const bool trial=active.buy.x&&cost<=0;
         UpgradeProof proof{cash,cost};
         for(int ms:{135,145,185,210,265,300,340}){
             if(crowded&&ms>185)break;
@@ -1628,7 +1716,7 @@ struct Session{
             else {after=first;first.release();}
             if(!board(after)||vote(after)||outcome(after).state!=Outcome::unknown)return;
             updated=panel(after);
-            int value=balance(after);
+            int value=balance(after);remaining=value;
 
             // A hover colour or price change alone cannot prove an upgrade.
             bool stable=updated.open&&previous.open&&unit.identifies(updated)&&unit.identifies(previous)&&
@@ -1637,11 +1725,24 @@ struct Session{
                          (updated.maximum&&previous.maximum&&!active.maximum)||
                          (changedUnit(active,updated)&&changedUnit(active,previous)&&
                           updated.price>0&&active.price>0&&updated.price!=active.price));
-            if(proof.observe(value,stable)){bought=true;break;}
+            if(trial){
+                // The same layout and title must remain present. A small cash
+                // fluctuation alone cannot confirm a blind purchase.
+                bool same=updated.open&&previous.open&&updated.buy==active.buy&&previous.buy==active.buy&&
+                    updated.dismiss==active.dismiss&&previous.dismiss==active.dismiss&&
+                    !updated.name.empty()&&!previous.name.empty()&&cv::countNonZero(updated.name)>12&&
+                    cv::countNonZero(previous.name)>12&&unit.identifies(updated)&&unit.identifies(previous)&&
+                    !different(previous,updated);
+                bool evolved=same&&changedUnit(active,updated)&&changedUnit(active,previous);
+                bool debit=proof.observe(value,false);
+                if(same&&(stable||(evolved&&debit))){bought=true;break;}
+            }else if(proof.observe(value,stable)){bought=true;break;}
             previous=updated;
         }
         if(bought){
             if(history.preference>=0&&history.executed<0)history.executed=1;
+            afterPurchase(remaining);
+            if(trial)report("Пробная прокачка подтверждена · юнит "+std::to_string(idx+1));
             unit.failedVisits=0;unit.noOffer=0;unit.clearBlind();
             if(cost>0&&unit.slot)quotes[{unit.slot,std::max(1,unit.level)}]={cost,now()+90};
             if(updated.maximum&&previous.maximum&&unit.identifies(updated)&&unit.identifies(previous))unit.maximum=true;
@@ -1654,7 +1755,11 @@ struct Session{
             }
         }else{
             if(cost<=0){
-                unit.deferBlind(cash,now());unit.next=now()+1.5;
+                if(trial){
+                    unit.trialCash=cash;
+                    report("Пробная прокачка без подтверждения · сменю юнита до нового дохода");
+                }else unit.deferBlind(cash,now());
+                unit.next=now()+1.5;
                 report("Цена не прочитана · жду роста баланса или повторной проверки этого юнита");
             }else{
                 unit.price=cost;unit.priceUntil=now()+8;
@@ -1747,6 +1852,7 @@ struct Session{
         auto& s=slots[card.x];
         s.made++;s.miss=0;s.next=0;
         if(history.preference>=0&&history.executed<0)history.executed=0;
+        if(!after.empty())afterPurchase(balance(after));
         units.push_back({q,card.x});owned.push_back(q);
         if(school&&!cameraFrozen&&!finalViewKey.empty()&&plan.exits()&&!plan.road.empty()){
             cameraFrozen=true;
@@ -1775,7 +1881,7 @@ struct Session{
         bool first=crowded&&!slot.miss&&!unseen&&
             ((owned.empty()&&slot.made==0&&!recent)||(slot.limit>0&&!slot.full()));
         if(!first){
-            io.aim(key);base=read(160);
+            io.aim(key);base=read(crowded?105:160);
             auto limit=placed(base);
             if(limit.limit<0&&slot.made>0&&(!shared||slot.miss>=2)){base=read(170);limit=placed(base);}
             if(limit.limit>0&&limit==placed(read(85)))slot.update(limit);
@@ -1804,7 +1910,7 @@ struct Session{
             }
             return true;
         };
-        io.aim({160,33});base=read(first?65:150);
+        io.aim({160,33});base=read(first?65:crowded?100:150);
         if(!validSelection(base))return;
         auto check=viewOf(base);
         if(owned.empty()&&!plan.sameExitLane(check)){
@@ -1872,8 +1978,9 @@ struct Session{
             // before sending a single mouse down/up pair.
             selectionCash=balance(fresh);selectionTime=now();
             io.aim(key);
-            io.wait(shared?90:80);
+            io.wait(crowded?65:shared?90:80);
             io.press(key);sweepStep(false,card.x);pending=recent=card;recentAt=now();cancelTries=0;
+            if(!deployedCount())++openingLog.cards;
             report("Клик по карточке $"+std::to_string(card.cost)+" · портрет "+std::to_string(key.x)+","+std::to_string(key.y));
         }
         auto chosen=read(crowded?110:shared?130:175);
@@ -1919,7 +2026,7 @@ struct Session{
                     if(low(c)<32||peak(c)>=42||peak(c)-low(c)>8)continue;
                 }
             }
-            if(shared&&probes&&(now()-probeStart>(crowded?.50:.85)||now()-selectionTime>1.45))break;
+            if(shared&&probes&&(now()-probeStart>(crowded?.36:.85)||now()-selectionTime>1.45))break;
             ++probes;io.aim(q);auto a=read(crowded?95:120);
             auto safe=[&]{return board(a)&&!panel(a).open&&!vote(a)&&outcome(a).state==Outcome::unknown;};
             if(!safe())return;
@@ -1938,7 +2045,7 @@ struct Session{
                 slot.update(active);settle();return;
             }
             if(hint==Hint::blocked){
-                ++reds;
+                ++reds;if(!deployedCount())++openingLog.red;
                 if((tutor||scene)&&job.opt.learn&&redGhost(base,a,q)&&balance(a)>=card.cost){
                     auto confirm=read(70);
                     if(board(confirm)&&!panel(confirm).open&&!placed(confirm).full()&&balance(confirm)>=card.cost&&redGhost(base,confirm,q)){
@@ -1949,7 +2056,7 @@ struct Session{
                 reject(q,12);continue;
             }
             if(hint==Hint::none){
-                ++unknown;
+                ++unknown;if(!deployedCount())++openingLog.missing;
                 if(dist(q,{160,90})>22&&positive(inspectSite(base,a,{160,90})))++centerHits;
                 if(seen)reject(q,9);
                 continue;
@@ -2013,6 +2120,7 @@ struct Session{
                 reject(q,40);recovery.failed();
                 if(owned.empty()){
                     ++badViews;++openingVetoes;
+                    if(!deployedCount())++openingLog.rejected;
                     if(openingVetoes<2&&!conflict&&!finalView.roof&&!urgent()&&
                        now()-selectionTime<(crowded?.62:1.))continue;
                     if(openingVetoes>=2&&job.opt.turn)report("Две отмены постановки · проверю другой сектор");
@@ -2038,6 +2146,7 @@ struct Session{
             if(scene&&job.opt.learn)attempt=snapshot(q);
             receipt=PurchaseProof{card,q,cash,marked};receiptDeadline=now()+2.6;
             io.press(q);
+            if(!deployedCount())++openingLog.pressed;
             report(string("Клик по полю · ")+(positive(hint)&&positive(second)?"цвет":"Placed и модель")+
                 " · $"+std::to_string(card.cost)+" · "+std::to_string(q.x)+","+std::to_string(q.y));
             for(int ms:{125,140,225,320}){
@@ -2538,6 +2647,10 @@ struct Session{
         int previousRank=state.bestRank;
         ++squareDecisions;
         auto move=state.steer(view,desc,t,n.blockedMoves,wrong,hint);
+        if(view.clear&&t<n.escapeUntil&&n.exitCount&&!view.atSteps()&&!view.giftSide&&
+           (move.mask&4)&&!view.blue&&!view.crate){
+            move={state.turn,140,"после EXIT осматриваю площадь без шага назад"};
+        }
         if(state.bestRank>previousRank){
             n.checkpoint=t;n.legMoves=0;
             report(state.bestRank==3?"Контрольная точка · лестница Endless":"Контрольная точка · вход Endless удерживается");
@@ -2708,7 +2821,20 @@ struct Session{
             return !img.empty()&&lobby::popup(img).x&&!panel(img).open&&healthPercent(img)<0&&
                    outcome(img).state==Outcome::unknown&&!home::fault(img);
         };
-        if(!lobby::hud(small)&&!modal(f)){
+        const bool lobbyHud=lobby::hud(small);
+        if(playing&&!resultSeen&&!nav.active&&!nav.joining){
+            if(!lobbyHud&&!modal(f))lobbyCandidate=0;
+            else{
+                // No steering, chat or popup input on ambiguous frames. A
+                // result/ballot and a live board belong to the battle path.
+                if(hasBattleHud(f)){lobbyCandidate=0;return false;}
+                if(!confirmLobbyReturn(now())){
+                    report("Лобби · перепроверяю возврат, сохраняю состояние боя");
+                    next=now()+.9;return true;
+                }
+            }
+        }else lobbyCandidate=0;
+        if(!lobbyHud&&!modal(f)){
             if(!nav.active&&!nav.joining){lostLobby=0;return false;}
             // Black teleport and queue screens are not a match or a new walking target.
             bool menuReady=opt.infinite?vote(f)!=0:opt.world&&menu(f,opt.world,opt.level).x;
@@ -2802,6 +2928,9 @@ struct Session{
         auto second=read(crowded?42:60);
         if(urgent()||second.empty())return true;
         auto m=lobby::normalize(second);
+        if(playing&&!resultSeen&&(!lobby::hud(m)||hasBattleHud(second))){
+            lobbyCandidate=0;next=now()+.15;return true;
+        }
         if(!lobby::hud(m)||reconnect277(second).x)return true;
         if(lobby::popup(second).x)return true;
         popupTries=0;
@@ -2827,7 +2956,8 @@ struct Session{
                (lobby::mainFloor(m)&&lobby::mainFloor(small))||
                (lobby::floorZone(m)==lobby::room&&lobby::floorZone(small)==lobby::room))nav.exitStep=0;
             else if(!secondStart.x&&!urgent()){
-                auto escape=nav.leavePad();
+                auto escape=nav.clearPad(small,m);
+                if(!escape.mask)escape=nav.leavePad();
                 io.walk(escape.mask,escape.ms);nav.issued(escape,desc);report(string("Лобби · ")+escape.reason);
                 next=now()+.24;return true;
             }
@@ -2872,7 +3002,7 @@ struct Session{
         }
         lobby::Sign sign;
         if(opt.infinite&&nav.zone==lobby::snow&&!nav.starts&&!at.start.x&&!nav.loading&&
-           !nav.exitStep&&!at.side&&lobby::outdoors(m)&&lobby::outdoors(small)){
+           !nav.exitStep&&lobby::outdoors(m)&&lobby::outdoors(small)){
             sign=lobby::winterSign(m);
             if(sign.x>=0){
                 auto previous=lobby::winterSign(small);
@@ -2884,6 +3014,8 @@ struct Session{
         lobby::WinterView winterView;
         if(opt.infinite&&nav.zone==lobby::snow&&!nav.loading&&!at.start.x&&!nav.exitStep){
             winterView=lobby::WinterView::see(small,m,at,sign,nav.winter.locked());
+            // A side obstruction may hide the stair edge but not the sign.
+            // Keep the side-step veto while turning toward a distant sign.
             nav.stairs.observe(winterView,now());
             if(nav.approachingSteps(now())&&now()>=nav.stairs.reportDue&&
                ((managedLobby()&&nav.lobbySince&&now()-nav.lobbySince>=180)||
@@ -3050,8 +3182,8 @@ struct Session{
         }
         if(opt.infinite&&door&&!exactTeacher&&!nav.rescue&&!nav.exitStep&&now()>=nav.escapeUntil&&change<14){
             int d=at.x-200;
-            int mask=std::abs(d)<=21?1:d<0?2:8;
-            int duration=mask==1?205:std::clamp(std::abs(d)*3,65,155);
+            auto steer=nav.doorStep(at);
+            int mask=steer.mask,duration=steer.ms;
             if(mask==1&&std::abs(d)<=14&&at.width>0&&at.width<60&&nav.lastKeys==1&&
                !nav.doorFlat&&!nav.stillCount&&!nav.blockedMoves)duration=255;
             bool usedTeacher=false;
@@ -3067,7 +3199,7 @@ struct Session{
             io.walk(mask,duration);nav.issued({mask,duration},desc);++nav.walks;
             if(usedTeacher)taught({nav.pupil.clip,nav.zone,now()+12});
             movedInLobby(mask,duration,desc,second,true);
-            report((usedTeacher?"Учитель · маршрут "+std::to_string(nav.pupil.clip+1)+" · ":string{})+"Christmas Lobby · удерживаю дверь x="+std::to_string(at.x)+(mask==1?" · вперёд":" · выравниваюсь"));
+            report((usedTeacher?"Учитель · маршрут "+std::to_string(nav.pupil.clip+1)+" · ":string{})+"Christmas Lobby · удерживаю дверь x="+std::to_string(at.x)+" · "+steer.reason);
             next=now()+.12;return true;
         }
         if(opt.infinite&&change<10&&at.cue!=lobby::avoid&&at.cue!=lobby::wrongPad&&!at.side){
@@ -3369,6 +3501,7 @@ struct Session{
             }
             if(memory.awaiting||voted){memory.awaiting=false;memory.save();}
             mapClick.reset();playing=true;started=now();report("Матч подтверждён · начинаю обзор");
+            if(awaitRestoredBattle){awaitRestoredBattle=false;report("RAM · после восстановления подтверждено игровое поле");}
         }
         if(now()-history.last>=.32){
             history.observe(healthPercent(frame),now());history.last=now();
@@ -3528,16 +3661,26 @@ struct Session{
         }
         if(!live.exits()&&(turns||triedOverview||storyMoves||now()-started>=2.0)&&scout(frame,live))return;
         if(accepted!=1){
+            double scanStart=now();
             int yaw=turns,pitch=learnedPitch,wheel=zoom;
             if(!newPose(frame,live)){
-                if(!shared||deployedCount()||urgent()||(turns==yaw&&learnedPitch==pitch&&zoom==wheel))return;
+                if(finished||!shared||deployedCount()||urgent()||(turns==yaw&&learnedPitch==pitch&&zoom==wheel))return;
                 // Inspect the result of this turn before releasing focus for a whole client cycle.
                 auto after=read(55);
                 if(!board(after)||healthPercent(after)<=0||vote(after)||panel(after).open||
                    placed(after).limit>0||outcome(after).state!=Outcome::unknown||urgent())return;
                 auto arrived=viewOf(after);
                 if(!arrived.exits()&&scout(after,arrived))return;
-                if(!ready(arrived)||!newPose(after,arrived))return;
+                if(!ready(arrived)){
+                    // Use the rest of a short visit for one more search step.
+                    // Never purchase from the pre-turn frame.
+                    if(continueOpeningScan(arrived,now()-scanStart)){
+                        if(arrived.entries())report("Поиск выхода · продолжаю обзор после двух шагов");
+                        newPose(after,arrived);
+                    }
+                    return;
+                }
+                if(!newPose(after,arrived))return;
             }
             frame=read();
         }else if(!plan.matches(live,job.opt.infinite)&&fixedScene(frame,live)){
@@ -3829,11 +3972,12 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
     double watchReport=watchStart+10;
     std::vector<std::jthread> observers;
     for(size_t lane=0;lane<lanes;lane++)observers.emplace_back([&,lane](std::stop_token cancel){
-        try{
-            while(!cancel.stop_requested()&&!stop){
-                double start=now();bool critical=false;
-                for(size_t i=lane;i<jobs.size();i+=lanes){
-                    if(cancel.stop_requested()||stop)return;
+        // Each client is isolated. A bad capture must not kill its lane.
+        while(!cancel.stop_requested()&&!stop){
+            double start=now();bool critical=false;
+            for(size_t i=lane;i<jobs.size();i+=lanes){
+                if(cancel.stop_requested()||stop)return;
+                try{
                     Window watched;
                     {std::lock_guard lock(guard);watched=live[i].window;}
                     if(!watched.id)continue;
@@ -3874,11 +4018,13 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                     if(old.end.yes.x&&hint.time-old.time<1.2&&!hint.end.yes.x&&hint.urgency!=3)continue;
                     if(hint.end.yes.x)hint.first=old.end.yes.x&&hint.time-old.time<1.2?old.first:hint.time;
                     old=hint;
-                }
-                while(!cancel.stop_requested()&&!stop&&now()-start<(critical?.095:.20))
-                    std::this_thread::sleep_for(std::chrono::milliseconds(12));
+                }catch(const Stopped&){return;}
+                catch(const std::exception&){failed=true;continue;}
+                catch(...){failed=true;continue;}
             }
-        }catch(...){failed=true;}
+            while(!cancel.stop_requested()&&!stop&&now()-start<(critical?.095:.20))
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        }
     });
     vector<Signal> inbox(sessions.size());
     auto immediate=[&](size_t i,const Signal& s,double t){
@@ -3906,8 +4052,21 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
         return false;
     };
     size_t scans=0,skips=0;
+    double heartbeat=now()+60,observerNotice=0;
+    int transient=0;
+    auto retryPass=[&]{
+        {std::lock_guard lock(guard);std::fill(mail.begin(),mail.end(),Signal{});}
+        std::fill(signals.begin(),signals.end(),Signal{});
+        log(0,"Сбой проверки окон · повтор на свежих кадрах "+std::to_string(++transient)+"/3");
+        io.wait(200*transient);
+    };
     while(!stop){
         try{
+        if(now()>=heartbeat){
+            heartbeat=now()+60;
+            log(0,"Контроль · автопроход активен · окон в очереди "+std::to_string(
+                std::count_if(sessions.begin(),sessions.end(),[](auto& c){return !c.finished;})));
+        }
         if(managed){
             bool remaining=false,ready=false;
             for(size_t i=0;i<sessions.size();++i){
@@ -3937,6 +4096,7 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                 }
                 signals[i]={};visited[i]=completed[i]=retryWindow[i]=0;blind[i]=false;
                 io.selectClients(live);
+                c.awaitRestoredBattle=true;
                 c.report("RAM · окно восстановлено, PID "+std::to_string(result->pid));
                 remaining=ready=true;
             }
@@ -3944,7 +4104,10 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
             if(!ready){io.wait(90);continue;}
         }
         io.checkFocus();
-        if(failed.exchange(false))log(0,"Фоновый обзор остановлен · продолжаю проверку по очереди");
+        if(now()>=observerNotice&&failed.exchange(false)){
+            observerNotice=now()+10;
+            log(0,"Сбой фоновой проверки · продолжаю обзор со следующего кадра");
+        }
         if(!observers.empty()){
             vector<Watch> stats;
             bool reportWatch=now()>=watchReport;
@@ -4022,9 +4185,12 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                 lane.loading||lane.blockedMoves>=2||lane.retryClose>t);
             if(recent&&candidate.resultSeen&&urgency==3)score+=1.;
             if(recent&&(urgency==1||urgency==2)&&candidate.crowded){
+                if(!waiting&&visited[i])score+=dispatch::boardBonus(t-completed[i],request.units,request.pending);
                 if(!request.units&&candidate.plan.exits()&&candidate.accepted>0)score+=.6;
                 if(candidate.awaitPanel>=0||candidate.upgradeTicket)score+=.85;
             }
+            if(candidate.crowded&&visited[i])
+                score+=dispatch::overdue(t-completed[i],urgency,lane.exitStep>0&&!lane.loading);
             if(urgency==6&&candidate.faultConfirmed&&t-candidate.faultConfirmed<6.)score+=1.25;
             if(rush)score=2e12+(candidate.replayTries?0:10000)+t-std::max(signals[i].first,completed[i]);
             if(score>best){best=score;pick=i;}
@@ -4085,6 +4251,12 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
             if(alert.first&&current.replayTries>attempts)
                 log(current.job.opt.slot,"От обнаружения YES до клика · "+std::to_string(cvRound((current.lastReplay-alert.first)*1000))+" мс");
             if(interruptions[pick]){current.report("Окно снова доступно · проверка возобновлена");interruptions[pick]=0;}
+            }catch(const cv::Exception& e){
+                current.route.invalidate();
+                {std::lock_guard lock(guard);mail[pick]={};}
+                retryWindow[pick]=now()+std::min(5.,.35*++interruptions[pick]);
+                if(interruptions[pick]==1||interruptions[pick]%6==0)
+                    current.report("Сбой кадра OpenCV "+std::to_string(e.code)+" · повторю проверку окна");
             }catch(const WindowUnavailable& e){
                 if(sessions.size()==1&&!managed)throw;
                 current.route.invalidate();
@@ -4093,7 +4265,7 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                     current.report(string(e.what())+" · пропускаю только это окно");
             }
             // Age from completion, while reporting full start-to-start gaps separately.
-            completed[pick]=now();
+            completed[pick]=now();transient=0;
         }
         }catch(const FocusLost& e){
             // The input call has unwound (including button release). Never replay it.
@@ -4127,6 +4299,12 @@ void run(IO& io,const vector<Job>& jobs,std::atomic<bool>& stop,Logger log,const
                 if(c.receipt)c.receiptDeadline=std::max(c.receiptDeadline,resumed+.6);
             }
             log(0,"Фокус восстановлен · заново проверяю все окна");
+        }catch(const cv::Exception&){
+            if(stop||transient>=3)throw;
+            retryPass();
+        }catch(const std::system_error&){
+            if(stop||transient>=3)throw;
+            retryPass();
         }
     }
 }

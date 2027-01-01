@@ -186,7 +186,14 @@ static int cleanTray(const ParentExit& parent,const std::atomic<bool>& cancel,Cl
 }
 static Cleanup cleanRemainder(ParentExit parent,std::shared_ptr<std::atomic<bool>> cancel){
     Cleanup result;
-    result.tray=cleanTray(parent,*cancel,result);
+    // A transient child can still become an interactive client. Check twice
+    // on this worker, holding the first handle across the observation gap.
+    TrayCandidate first;
+    result.tray=findTray(parent,*cancel,first,true);
+    if(result.tray==1){
+        for(int i=0;i<8 && !*cancel;++i)Sleep(100);
+        result.tray=cleanTray(parent,*cancel,result,&first);
+    }
     cleanHandlers(parent,*cancel,result);
     return result;
 }
@@ -270,7 +277,11 @@ struct TrayWatch::Impl {
                 if(!item.due||now()<item.due||(GetAsyncKeyState(VK_END)&0x8000)){++it;continue;}
                 lock.unlock();
                 bool again=false;
-                try{again=visit(item);}catch(...){/* fail closed */}
+                try{
+                    if(!item.first.handle)log(item.slot,"tray-refresh");
+                    again=visit(item);
+                    if(!again&&!closing&&item.first.handle)log(item.slot,"tray-refresh");
+                }catch(...){/* fail closed */}
                 lock.lock();
                 if(again)++it;else it=pending.erase(it);
             }

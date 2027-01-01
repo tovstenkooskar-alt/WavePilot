@@ -8,10 +8,10 @@ using System.Drawing;
 using System.ComponentModel;
 using System.Collections.Generic;
 [assembly: AssemblyTitle("WavePilot Setup")]
-[assembly: AssemblyVersion("5.0.0.15")]
-[assembly: AssemblyInformationalVersion("5.0.0-rc.15")]
+[assembly: AssemblyVersion("5.0.0.20")]
+[assembly: AssemblyInformationalVersion("5.0.0-rc.20")]
 class Setup {
-    static readonly string AppName="WavePilot 5.0 RC 15";
+    static readonly string AppName="WavePilot 5.0 RC 20";
     static readonly string DefaultDir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs",AppName);
     static string Destination(string input) {
         string s=Environment.ExpandEnvironmentVariables(input.Trim().Trim('"')).Replace('/','\\');
@@ -78,7 +78,12 @@ class Setup {
                     const string lessons="teacher-endless-v1.txt";
                     var parent=Directory.GetParent(root);
                     if(parent!=null){
-                        string old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 14","Data",lessons);
+                        string old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 19","Data",lessons);
+                        if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 18","Data",lessons);
+                        if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 17","Data",lessons);
+                        if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 16","Data",lessons);
+                        if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 15","Data",lessons);
+                        if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 14","Data",lessons);
                         if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 13 (build 3)","Data",lessons);
                         if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 13 (build 2)","Data",lessons);
                         if(!File.Exists(old))old=Path.Combine(parent.FullName,"WavePilot 5.0 RC 13","Data",lessons);
@@ -157,7 +162,7 @@ class Setup {
         form.AcceptButton=install;form.CancelButton=cancel;
         Action update=delegate{
             desc.Text=local.Checked?
-                "Новый профиль будет в подпапке Data. Скопируются только маршруты из соседней папки WavePilot 5.0 RC 14, RC 13 (включая сборки 3 и 2), RC 12, RC 11, RC 10, RC 9, RC 8, RC 7, RC 6, RC 5, RC 4, RC 3, RC 2, RC 1 или 4.9.7–4.9.2. Архиву обучения нужно до 2 ГБ.":
+                "Новый профиль будет в подпапке Data. Скопируются только маршруты из соседней папки WavePilot 5.0 RC 15, RC 14, RC 13 (включая сборки 3 и 2), RC 12, RC 11, RC 10, RC 9, RC 8, RC 7, RC 6, RC 5, RC 4, RC 3, RC 2, RC 1 или 4.9.7–4.9.2. Архиву обучения нужно до 2 ГБ.":
                 "Будут использоваться прежние настройки и обучение из %LOCALAPPDATA%\\WavePilot4. Архиву обучения нужно до 2 ГБ.";
             try{
                 var drive=new DriveInfo(Path.GetPathRoot(Destination(path.Text)));
